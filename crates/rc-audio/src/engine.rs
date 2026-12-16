@@ -1503,7 +1503,7 @@ impl AudioEngine {
         };
         let pos = self.atomics.playhead() / buf.sample_rate as f64;
         let dur = buf.duration_secs();
-        if dur < 18.0 || (dur - pos) > 14.0 {
+        if dur < 4.0 || (dur - pos) > (dur * 0.5).min(14.0) {
             return;
         }
         let next_track = {
@@ -2758,10 +2758,8 @@ fn spawn_cpal_output_thread(
                             }
                         }
 
-                        let (out_l, out_r) = dsp.process_frame(raw_l, raw_r);
                         output_gain += (gain - output_gain).clamp(-gain_step, gain_step);
-                        let fl = out_l * output_gain;
-                        let fr = out_r * output_gain;
+                        let (fl, fr) = dsp.process_with_gain(raw_l, raw_r, output_gain);
 
                         if out_channels == 1 {
                             frame[0] = 0.5 * (fl + fr);

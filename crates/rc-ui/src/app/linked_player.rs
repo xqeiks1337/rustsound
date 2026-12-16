@@ -41,10 +41,17 @@ impl RustsoundApp {
                     && !self.glass_layout.panel(PanelKind::Player).detached));
 
         let scale = ctx.pixels_per_point().max(0.5);
-        let size = Vec2::new(
-            (ctx.content_rect().width() - 24.0).clamp(440.0, 960.0),
-            54.0,
-        );
+        let custom = self.theme.mode == UiMode::CustomGlassStudio;
+        let panel = self.glass_layout.panel(PanelKind::Player);
+        let width = (ctx.content_rect().width() - 24.0).max(440.0);
+        let size = if custom {
+            Vec2::new(panel.custom_extent.unwrap_or(960.0).clamp(440.0, width),
+                panel.size[1].clamp(48.0,112.0))
+        } else {
+            Vec2::new(width.min(960.0),54.0)
+        };
+        let radius = if custom { panel.rounding.clamp(4.0,32.0) as u8 } else { 16 };
+        let opacity = if custom { (panel.opacity.clamp(0.2,1.0)*255.0) as u8 } else { 255 };
         let mut player = LinkedPlayerWindow {
             child: self.linked_player_hwnd,
             size: [size.x, size.y],
@@ -125,8 +132,8 @@ impl RustsoundApp {
                 let surface = area.shrink(2.0);
                 ui.painter().rect(
                     surface,
-                    CornerRadius::same(16),
-                    Color32::from_rgb(25, 26, 30),
+                    CornerRadius::same(radius),
+                    Color32::from_rgba_unmultiplied(25, 26, 30, opacity),
                     Stroke::new(1.0, Color32::from_white_alpha(28)),
                     StrokeKind::Inside,
                 );

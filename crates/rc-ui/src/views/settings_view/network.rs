@@ -27,7 +27,9 @@ pub(super) fn render_network_card(
             ui.set_min_width(ui.available_width());
             ui.horizontal(|ui| {
                 let (ir, _) = ui.allocate_exact_size(Vec2::splat(18.0), Sense::hover());
-                let dot = if telem.connected_ok {
+                let partial = hub.diag_report.as_ref().is_some_and(|r|
+                    !(r.website_ok && r.api_ok && r.audio_cdn_ok && r.doh_ok));
+                let dot = if telem.connected_ok && !partial {
                     Color32::from_rgb(52, 211, 153)
                 } else {
                     Color32::from_rgb(245, 180, 65)
@@ -36,7 +38,7 @@ pub(super) fn render_network_card(
                 ui.add_space(4.0);
                 ui.label(txt_semi(tr("net.title"), 14.5, text_primary));
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    ui.label(txt_med(&telem.status_label, 12.0, dot));
+                    ui.label(txt_med(if partial { loc("Last check: partial access", "Последняя проверка · частичный доступ") } else { &telem.status_label }, 12.0, dot));
                 });
             });
 

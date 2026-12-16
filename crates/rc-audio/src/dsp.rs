@@ -62,6 +62,10 @@ pub struct DspConfig {
     #[serde(default = "eq_widths")]
     pub eq_q: [f32;10],
     #[serde(default)]
+    pub extra_eq: [[f32; 3]; 21],
+    #[serde(default)]
+    pub extra_count: usize,
+    #[serde(default)]
     pub preamp_db: f32,
     #[serde(default = "default_headroom")]
     pub auto_headroom: bool,
@@ -143,12 +147,64 @@ impl DspConfig {
         let treble = self.treble_boost_db.clamp(0.0,10.0);
         let mut peak = bass.max(treble);
         if self.eq_enabled {
+            for &[freq, gain, _] in self.extra_eq.iter().take(self.extra_count) {
+                let shelf = if freq <= 125.0 { bass } else if freq >= 8000.0 { treble } else { 0.0 };
+                peak = peak.max(gain.clamp(-12.0,12.0) + shelf);
+            }
             for (&freq, &gain) in self.eq_centers.iter().zip(&self.eq_gains_db) {
                 let shelf = if freq <= 125.0 { bass } else if freq >= 8000.0 { treble } else { 0.0 };
                 peak = peak.max(gain.clamp(-12.0,12.0) + shelf);
             }
         }
         peak
+    }
+
+    pub fn set_band_count(&mut self, count: usize) {
+        if !matches!(count, 10 | 15 | 31) { return; }
+        self.extra_count = count - 10;
+        let q = if count == 31 { 4.32 } else if count == 15 { 2.14 } else { 1.41 };
+        for i in 0..count {
+            let hz = 20.0 * 1000_f32.powf(i as f32 / (count-1) as f32);
+            if i < 10 {
+                self.eq_centers[i] = if count == 10 { EQ_BANDS_HZ[i] } else { hz };
+                self.eq_q[i] = q;
+                self.eq_gains_db[i] = 0.0;
+            } else {
+                self.extra_eq[i-10] = [hz,0.0,q];
+            }
+        }
+        self.eq_enabled = true;
+        self.preset = DspPreset::Custom;
+    }
+
+    pub fn import_apo(&mut self, text: &str) -> Result<(), &'static str> {
+        let mut next = self.clone();
+        next.set_band_count(10);
+        let mut n = 0;
+        for line in text.lines() {
+            let line = line.split('#').next().unwrap_or("").trim();
+            if line.is_empty() { continue; }
+            let (_, body) = line.split_once(':').ok_or("Ожидается формат Equalizer APO")?;
+            let fields: Vec<_> = body.split_whitespace().collect();
+            let number = |s: &str, min: f32, max: f32| s.parse::<f32>().ok()
+                .filter(|v| (min..=max).contains(v)).ok_or("Значение вне диапазона");
+            if line.starts_with("Preamp:") {
+                next.preamp_db = number(fields.first().ok_or("Нет усиления")?, -12.0, 12.0)?;
+                continue;
+            }
+            if !line.starts_with("Filter ") { return Err("Поддерживаются только Preamp и Filter PK"); }
+            if fields.first() == Some(&"OFF") { continue; }
+            let ["ON","PK","Fc",hz,"Hz","Gain",gain,"dB","Q",q] = fields.as_slice()
+                else { return Err("Поддерживаются только фильтры PK"); };
+            if n == 31 { return Err("Максимум 31 фильтр"); }
+            let row = [number(hz,20.0,20000.0)?,number(gain,-12.0,12.0)?,number(q,0.3,8.0)?];
+            if n < 10 { next.eq_centers[n]=row[0]; next.eq_gains_db[n]=row[1]; next.eq_q[n]=row[2]; }
+            else { next.extra_eq[n-10]=row; next.extra_count=n-9; }
+            n+=1;
+        }
+        if n == 0 { return Err("Нет активных фильтров"); }
+        *self = next;
+        Ok(())
     }
 
     fn base(preset: DspPreset) -> Self {
@@ -158,6 +214,8 @@ impl DspConfig {
             eq_gains_db: [0.0; 10],
             eq_centers: eq_centers(),
             eq_q: eq_widths(),
+            extra_eq: [[0.0; 3]; 21],
+            extra_count: 0,
             preamp_db: 0.0,
             auto_headroom: true,
             bass_boost_db: 0.0,
@@ -700,8 +758,8 @@ impl LoudnessAnalyzer {
 pub struct DspProcessor {
     sample_rate: f32,
     pub config: DspConfig,
-    eq_l: [Biquad; 10],
-    eq_r: [Biquad; 10],
+    eq_l: [Biquad; 31],
+    eq_r: [Biquad; 31],
     bass_l: Biquad,
     bass_r: Biquad,
     treble_l: Biquad,
@@ -737,8 +795,8 @@ impl DspProcessor {
         let mut proc = Self {
             sample_rate: sr,
             config: config.clone(),
-            eq_l: [Biquad::default(); 10],
-            eq_r: [Biquad::default(); 10],
+            eq_l: [Biquad::default(); 31],
+            eq_r: [Biquad::default(); 31],
             bass_l: Biquad::default(),
             bass_r: Biquad::default(),
             treble_l: Biquad::default(),
@@ -777,6 +835,13 @@ impl DspProcessor {
             };
             self.eq_l[i].set_peaking(self.sample_rate, freq, q, g);
             self.eq_r[i].set_peaking(self.sample_rate, freq, q, g);
+        }
+        self.config.extra_count = self.config.extra_count.min(21);
+        for (i,&[hz,gain,q]) in self.config.extra_eq.iter().take(self.config.extra_count).enumerate() {
+            let hz = hz.clamp(20.0, (self.sample_rate*0.45).min(20000.0));
+            for filter in [&mut self.eq_l[10+i], &mut self.eq_r[10+i]] {
+                filter.set_peaking(self.sample_rate,hz,q.clamp(0.3,8.0),gain.clamp(-12.0,12.0));
+            }
         }
         let bass = self.config.bass_boost_db.clamp(0.0, 12.0);
         self.bass_l.set_low_shelf(self.sample_rate, 78.0, bass);
@@ -824,13 +889,17 @@ impl DspProcessor {
 
     /// Обрабатывает один стерео-фрейм, возвращает `(L, R)` в `[-1.0, 1.0]`.
     #[inline]
-    pub fn process_frame(&mut self, mut l: f32, mut r: f32) -> (f32, f32) {
+    pub fn process_frame(&mut self, l: f32, r: f32) -> (f32, f32) {
+        self.process_with_gain(l, r, 1.0)
+    }
+
+    pub(crate) fn process_with_gain(&mut self, mut l: f32, mut r: f32, gain: f32) -> (f32, f32) {
         if (self.preamp_lin - 1.0).abs() > 0.005 {
             l *= self.preamp_lin;
             r *= self.preamp_lin;
         }
         if self.config.eq_enabled {
-            for i in 0..10 {
+            for i in 0..10+self.config.extra_count {
                 l = self.eq_l[i].process(l);
                 r = self.eq_r[i].process(r);
             }
@@ -919,8 +988,8 @@ impl DspProcessor {
         }
 
         // Мягкий сатуратор/лимитер, исключающий цифровой клиппинг при высоком Bass Boost
-        l = soft_limit(l);
-        r = soft_limit(r);
+        l = soft_limit(l * gain);
+        r = soft_limit(r * gain);
 
         if self.fft_enabled {
             let mono = 0.5 * (l + r);
@@ -990,6 +1059,31 @@ fn soft_limit(x: f32) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn apo_and_extended_eq() {
+        let mut cfg = DspConfig::default();
+        cfg.set_band_count(31);
+        cfg.extra_eq[20][1]=12.0;
+        let mut dsp = DspProcessor::new(48000,cfg.clone());
+        for i in 0..4096 {
+            let v = (i as f32 * 0.01).sin()*3.0;
+            assert!(dsp.process_with_gain(v,v,0.8).0.abs() <= 1.0);
+        }
+        assert!(cfg.import_apo("Filter 1: ON PK Fc NaN Hz Gain 2 dB Q 1").is_err());
+        assert_eq!(cfg.extra_count,21);
+        cfg.import_apo("Preamp: -4 dB\nFilter 1: ON PK Fc 80 Hz Gain 3 dB Q 1").unwrap();
+        assert_eq!(cfg.extra_count,0);
+        assert_eq!(cfg.eq_gains_db[0],3.0);
+    }
+
+    #[test]
+    fn volume_precedes_final_limiter() {
+        let mut dsp = DspProcessor::new(48000, DspConfig::default());
+        let (l,r) = dsp.process_with_gain(2.0,-2.0,0.25);
+        assert!((l-0.5).abs()<0.001 && (r+0.5).abs()<0.001);
+        assert_eq!(dsp.process_with_gain(5.0, 5.0, 0.0), (0.0,0.0));
+    }
 
     #[test]
     fn dsp_slowed_reverb_and_bass_boost_stay_bounded_and_populate_fft() {

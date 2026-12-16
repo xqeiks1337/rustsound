@@ -84,6 +84,7 @@ pub struct RustsoundApp {
     hub: DataHub,
     audio: Arc<AudioEngine>,
     images: ImageStore,
+    tray_trimmed: bool,
     live_wallpaper: crate::live_wallpaper::LiveWallpaperPlayer,
     theme: UiThemeState,
     studio_drawer: StudioDrawerState,
@@ -175,8 +176,8 @@ struct StartingApp {
 impl eframe::App for StartingApp {
     fn logic(&mut self, ctx: &Context, frame: &mut eframe::Frame) {
         trace_boot("logic");
-        let start = self.shown.get_or_insert_with(std::time::Instant::now);
-        if self.ready.is_none() && !self.failed && start.elapsed().as_millis() >= 700 {
+        self.shown.get_or_insert_with(std::time::Instant::now);
+        if self.ready.is_none() && !self.failed {
             match self.rx.try_recv() {
                 Ok(Ok(finish)) => {
                     trace_boot("finish");
@@ -485,6 +486,7 @@ impl RustsoundApp {
                     theme.studio.custom_font_path.clone(),
                 ),
                 theme,
+                tray_trimmed: false,
                 live_wallpaper: crate::live_wallpaper::LiveWallpaperPlayer::new(),
                 studio_drawer: StudioDrawerState::default(),
                 dsp_open: false,
@@ -1212,7 +1214,8 @@ impl eframe::App for RustsoundApp {
         }
 
         // Only allocate/register the WGSL Glass backdrop pipeline when Glass Studio mode is actually active!
-        let use_glass_gpu = !self.safe_mode
+        let main_hidden = crate::win_dwm::is_window_hidden_or_minimized(self.hwnd);
+        let use_glass_gpu = !main_hidden && !self.safe_mode
             && !profile.is_lite()
             && self.theme.mode == UiMode::CustomGlassStudio;
         if self.glass_gpu_enabled != use_glass_gpu
@@ -1343,7 +1346,6 @@ impl eframe::App for RustsoundApp {
         );
 
         trace_boot("widgets");
-        let main_hidden = crate::win_dwm::is_window_hidden_or_minimized(self.hwnd);
         if main_hidden {
             let _ = self.sync_linked_player(ctx, &snap, float_rgb_to_c32(self.smooth_accent), false);
         }
@@ -1363,10 +1365,15 @@ impl eframe::App for RustsoundApp {
             self.images.trim_ram_cache_if_needed();
         }
 
+        let gm_active = self.game_mode.tick(!main_hidden && is_focused_early);
+        self.audio.set_game_mode(gm_active);
+        if main_hidden {
+            self.live_wallpaper.stop();
+        }
         // Smart FFT power-saving: compute spectrum ONLY when a live visualizer is actually visible and playing!
         self.audio
-            .set_low_memory_mode(self.hub.prefs.performance_profile.is_lite());
-        let hide_widgets = self.game_mode.is_active() && self.game_mode.config.hide_widgets_in_game;
+            .set_low_memory_mode(main_hidden || gm_active || profile.is_lite());
+        let hide_widgets = gm_active && self.game_mode.config.hide_widgets_in_game;
         let visualizer_visible = profile != PerformanceProfile::UltraLite && snap.state.is_active()
             && ((self.desktop_widgets.visualizer.enabled && !hide_widgets)
                 || (!self.hub.prefs.performance_profile.is_lite()
@@ -1460,6 +1467,12 @@ impl eframe::App for RustsoundApp {
             }
         }
 
+        let trim = main_hidden && !widgets_active && !detached_player_on;
+        if trim && !self.tray_trimmed {
+            self.images.cancel_stale_fetches();
+            self.images.clear_ram_cache();
+        }
+        self.tray_trimmed = trim;
         // Idle GPU/CPU sleep when hidden in tray or minimized (zero wasted GPU redraws!)
         if main_hidden {
             self.schedule_next_frame(
@@ -1637,12 +1650,13 @@ impl eframe::App for RustsoundApp {
         }
 
         let is_focused = ctx.input(|i| i.viewport().focused.unwrap_or(true));
-        let gm_active = self.game_mode.tick(is_focused);
-        self.audio.set_game_mode(gm_active);
+
         self.hub.tick_route_auto_refresh(gm_active || profile == PerformanceProfile::UltraLite);
 
         if let Some(ref err) = snap.error {
-            let err_msg = format!("Audio: {err}");
+            let err_msg = if err.contains("Audio start failed") || err.contains("segment[") {
+                loc("Could not start playback. Check the connection and retry.", "Не удалось загрузить аудио. Проверь подключение и повтори запуск.").to_owned()
+            } else { format!("Audio: {err}") };
             self.hub.push_dedup_audio_toast(err_msg);
         }
         let preview_id = snap
@@ -1950,6 +1964,7 @@ impl eframe::App for RustsoundApp {
                     let p = self.glass_layout.panel_mut(PanelKind::Player);
                     p.visible = true;
                     p.detached = !p.detached;
+                    p.dynamic_island = false;
                     let on = p.detached;
                     let _ = self
                         .hub
@@ -1965,8 +1980,8 @@ impl eframe::App for RustsoundApp {
                 PaletteCommand::ToggleDynamicIsland => {
                     let p = self.glass_layout.panel_mut(PanelKind::Player);
                     p.visible = true;
-                    p.detached = true;
                     p.dynamic_island = !p.dynamic_island;
+                    p.detached = p.dynamic_island;
                     let on = p.dynamic_island;
                     let _ = self
                         .hub

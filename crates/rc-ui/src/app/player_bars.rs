@@ -337,7 +337,7 @@ impl RustsoundApp {
                 Vec2::new(target_rect.width(), final_h),
             );
             let cr = CornerRadius::same(btn_round as u8);
-            ui.painter().rect_filled(pill_rect, cr, surface_hover);
+            ui.painter().rect_filled(pill_rect, cr, crate::kit::lerp_color(surface_hover, accent, 0.18));
             ui.painter().rect_stroke(
                 pill_rect,
                 cr,
@@ -387,12 +387,12 @@ impl RustsoundApp {
                 ui.painter().rect_filled(r, cr, hover_fill);
             }
             let icon_col = crate::kit::lerp_color(
-                crate::kit::lerp_color(text_secondary, text_primary, hov_t * 0.7),
+                crate::kit::lerp_color(text_secondary, accent, hov_t),
                 accent,
                 act_t,
             );
             if compact {
-                let ir = Rect::from_center_size(r.center(), Vec2::splat(17.0));
+                let ir = Rect::from_center_size(r.center(), Vec2::splat(19.0));
                 draw_icon(ui.painter(), ir, crate::state::nav_page_icon(nav), icon_col);
                 if resp.hovered() {
                     resp.clone().on_hover_text(&label);

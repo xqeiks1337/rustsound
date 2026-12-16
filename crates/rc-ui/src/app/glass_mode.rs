@@ -47,7 +47,7 @@ impl RustsoundApp {
         let desired_h = if s.compact_player {
             p_cfg.size[1].clamp(48.0, 62.0)
         } else {
-            p_cfg.size[1].clamp(54.0, 112.0)
+            p_cfg.size[1].clamp(48.0, 112.0)
         };
         let capsule_padding_y = 8.0;
         let mut body_rect = ctx.content_rect();
@@ -66,7 +66,7 @@ impl RustsoundApp {
         }
         if self.glass_layout.background_mode == GlassBackgroundMode::Wallpaper {
             let allow_wallpaper = self.hub.prefs.performance_profile != PerformanceProfile::UltraLite;
-            let live_paused = gm_active
+            let live_paused = gm_active || self.game_mode.is_battery_saver_active()
                 || !self.hub.prefs.animations_enabled
                 || ctx.input(|i| i.viewport().minimized.unwrap_or(false));
             let wp_path = s.custom_wallpaper.as_deref().filter(|_| allow_wallpaper);
@@ -350,11 +350,7 @@ impl RustsoundApp {
                 s.card_tint[0].max(22),
                 s.card_tint[1].max(22),
                 s.card_tint[2].max(25),
-                if floating_strip {
-                    255
-                } else {
-                    self.glass_layout.effective_panel_alpha(PanelKind::Player)
-                },
+                self.glass_layout.effective_panel_alpha(PanelKind::Player),
             );
             let cap_stroke = if show_edit {
                 edit_stroke
@@ -363,13 +359,7 @@ impl RustsoundApp {
             };
             let is_full_bar =
                 s.player_style == PlayerStyle::FullBottomBar && p_cfg.custom_extent.is_none();
-            let capsule_r = if is_full_bar {
-                0
-            } else if s.player_style == PlayerStyle::CornerCapsule {
-                16
-            } else {
-                p_cfg.rounding.clamp(10.0, 18.0) as u8
-            };
+            let capsule_r = p_cfg.rounding.clamp(4.0, 32.0) as u8;
 
             match p_cfg.dock {
                 DockEdge::Bottom | DockEdge::Top => {

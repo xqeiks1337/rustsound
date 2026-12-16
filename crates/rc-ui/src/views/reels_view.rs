@@ -48,6 +48,20 @@ pub fn render_reels_page(
         });
     }
 
+    // Coalesce touchpad momentum and wheel bursts into one card change.
+    let wheel_key = ui.scope_id().with("reels_wheel");
+    let (dy, now) = ui.input(|i| (i.smooth_scroll_delta.y, i.time));
+    if dy != 0.0 && ui.rect_contains_pointer(ui.available_rect_before_wrap()) {
+        let (last, sum) = ui.data(|d| d.get_temp::<(f64,f32)>(wheel_key)).unwrap_or((-1.0,0.0));
+        let mut delta = sum + dy;
+        let mut stamp = last;
+        if delta.abs() >= 16.0 && now-last >= 0.30 {
+            step_delta = if delta < 0.0 { 1 } else { -1 };
+            stamp = now;
+            delta = 0.0;
+        }
+        ui.data_mut(|d| d.insert_temp(wheel_key,(stamp,delta)));
+    }
     ui.vertical_centered(|ui| {
         ui.add_space(12.0);
         ui.horizontal(|ui| {
@@ -82,6 +96,7 @@ pub fn render_reels_page(
                 )
                 .clicked()
                 {
+                    hub.reels_retry = None;
                     hub.load_reels(false);
                 }
             });
@@ -89,6 +104,13 @@ pub fn render_reels_page(
 
         ui.add_space(16.0);
 
+        if let Some(at) = hub.reels_retry {
+            let wait = at.saturating_duration_since(std::time::Instant::now());
+            if !wait.is_zero() {
+                ui.label(format!("{} {} с", loc("Next check in", "Повтор через"),wait.as_secs()+1));
+                ui.ctx().request_repaint_after(std::time::Duration::from_secs(1));
+            }
+        }
         if hub.loading_reels && hub.reels_tracks.is_empty() {
             ui.add_space(60.0);
             ui.spinner();
@@ -117,18 +139,23 @@ pub fn render_reels_page(
             return;
         }
 
+        if hub.reels_pending_step && !hub.loading_reels && step_delta == 0
+            && hub.reels_index + 1 < hub.reels_tracks.len() {
+            step_delta = 1;
+        }
         if step_delta != 0 {
+            hub.reels_pending_step = step_delta > 0 && hub.reels_index + 1 == hub.reels_tracks.len();
             let max_i = hub.reels_tracks.len().saturating_sub(1);
             let next_i = (hub.reels_index as i32 + step_delta).clamp(0, max_i as i32) as usize;
             if next_i != hub.reels_index {
                 hub.reels_index = next_i;
                 let tr = hub.reels_tracks[next_i].clone();
-                let drop_offset = (tr.duration_ms() as f64 / 1000.0 * 0.32).clamp(15.0, 75.0);
+                let drop_offset = (tr.duration_ms() as f64 / 1000.0 * 0.32).min(75.0);
                 audio.play_at_offset(hub.reels_tracks.clone(), next_i, drop_offset);
             }
         }
 
-        if hub.reels_index + 4 >= hub.reels_tracks.len() && !hub.loading_reels {
+        if hub.reels_index + 8 >= hub.reels_tracks.len() && !hub.loading_reels {
             hub.load_reels(true);
         }
 
@@ -151,7 +178,7 @@ pub fn render_reels_page(
                     // Top counter & genre pill
                     ui.horizontal(|ui| {
                         ui.label(txt_semi(
-                            format!("#{} / {}", cur_idx + 1, hub.reels_tracks.len()),
+                            format!("#{}  ·  {}", hub.reels_base + cur_idx + 1, if hub.loading_reels { "…" } else { "∞" }),
                             12.0,
                             text_secondary,
                         ));
@@ -213,7 +240,7 @@ pub fn render_reels_page(
                             audio.toggle_play_pause();
                         } else {
                             let drop_offset =
-                                (tr.duration_ms() as f64 / 1000.0 * 0.32).clamp(15.0, 75.0);
+                                (tr.duration_ms() as f64 / 1000.0 * 0.32).min(75.0);
                             audio.play_at_offset(hub.reels_tracks.clone(), cur_idx, drop_offset);
                         }
                     }
@@ -318,10 +345,11 @@ pub fn render_reels_page(
                         .clicked()
                             && cur_idx > 0
                         {
+                            hub.reels_pending_step = false;
                             hub.reels_index = cur_idx - 1;
                             let prev_tr = hub.reels_tracks[hub.reels_index].clone();
                             let drop_offset =
-                                (prev_tr.duration_ms() as f64 / 1000.0 * 0.32).clamp(15.0, 75.0);
+                                (prev_tr.duration_ms() as f64 / 1000.0 * 0.32).min(75.0);
                             audio.play_at_offset(
                                 hub.reels_tracks.clone(),
                                 hub.reels_index,
@@ -356,7 +384,7 @@ pub fn render_reels_page(
                                 audio.toggle_play_pause();
                             } else {
                                 let drop_offset =
-                                    (tr.duration_ms() as f64 / 1000.0 * 0.32).clamp(15.0, 75.0);
+                                    (tr.duration_ms() as f64 / 1000.0 * 0.32).min(75.0);
                                 audio.play_at_offset(
                                     hub.reels_tracks.clone(),
                                     cur_idx,
@@ -448,12 +476,17 @@ pub fn render_reels_page(
                             18.0,
                         )
                         .clicked()
-                            && cur_idx + 1 < hub.reels_tracks.len()
                         {
+                            if cur_idx + 1 == hub.reels_tracks.len() {
+                                hub.reels_pending_step = true;
+                                hub.load_reels(true);
+                                return;
+                            }
+                            hub.reels_pending_step = false;
                             hub.reels_index = cur_idx + 1;
                             let next_tr = hub.reels_tracks[hub.reels_index].clone();
                             let drop_offset =
-                                (next_tr.duration_ms() as f64 / 1000.0 * 0.32).clamp(15.0, 75.0);
+                                (next_tr.duration_ms() as f64 / 1000.0 * 0.32).min(75.0);
                             audio.play_at_offset(
                                 hub.reels_tracks.clone(),
                                 hub.reels_index,

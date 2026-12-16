@@ -75,7 +75,7 @@ pub enum AsyncMessage {
     HomeLoaded(Result<Vec<HomeShelf>, String>),
     StreamLoaded(bool, Result<Paged<FeedItem>, String>),
     LikesLoaded(bool, Result<Paged<Track>, String>),
-    PlaylistsLoaded(Result<Vec<Playlist>, String>),
+    PlaylistsLoaded(u64, Result<Vec<Playlist>, String>),
     HistoryLoaded(Result<Vec<Track>, String>),
     SearchLoaded(String, Result<SearchResults, String>),
     LiveSearchLoaded(u64, String, Result<SearchResults, String>),
@@ -200,6 +200,7 @@ pub struct DataHub {
     pub live_search_loading: bool,
     pub live_search_sent_query: String,
     pub live_search_last_edit: Option<Instant>,
+    live_search_task: Option<tokio::task::JoinHandle<()>>,
     live_search_seq: u64,
     pub show_search_preview: bool,
     pub search_anchor_rect: Option<egui::Rect>,
@@ -300,6 +301,12 @@ pub struct DataHub {
     pub reels_tracks: Vec<Track>,
     pub reels_index: usize,
     pub loading_reels: bool,
+    pub reels_retry: Option<Instant>,
+    pub reels_pending_step: bool,
+    pub reels_base: usize,
+    reels_updated_at: Option<Instant>,
+    reels_round: usize,
+    reels_recent: std::collections::VecDeque<u64>,
 
     // App preferences (close behavior, autostart, cache quota, local folders, auto-download likes)
     pub prefs: AppPrefs,
@@ -434,6 +441,7 @@ impl DataHub {
             live_search_loading: false,
             live_search_sent_query: String::new(),
             live_search_last_edit: None,
+            live_search_task: None,
             live_search_seq: 0,
             show_search_preview: false,
             search_anchor_rect: None,
@@ -525,6 +533,12 @@ impl DataHub {
             reels_tracks: Vec::new(),
             reels_index: 0,
             loading_reels: false,
+            reels_retry: None,
+            reels_pending_step: false,
+            reels_base: 0,
+            reels_updated_at: None,
+            reels_round: 0,
+            reels_recent: Default::default(),
             prefs,
             waveforms: HashMap::new(),
             waveforms_pending: HashSet::new(),
@@ -1123,22 +1137,31 @@ impl DataHub {
                 }
                 AsyncMessage::ReelsLoaded(append, res) => {
                     self.loading_reels = false;
-                    if let Ok(tracks) = res {
-                        if append {
-                            let existing: HashSet<u64> =
-                                self.reels_tracks.iter().map(|t| t.id).collect();
-                            for t in tracks {
-                                if !existing.contains(&t.id) {
-                                    self.reels_tracks.push(t);
-                                }
-                            }
-                        } else {
-                            self.reels_tracks = tracks;
+                    let fresh = fresh_reels(res.unwrap_or_default(), &self.reels_tracks,
+                        &self.reels_recent, &self.liked_ids);
+                    if fresh.is_empty() {
+                        self.reels_retry = Some(Instant::now() + std::time::Duration::from_secs(20));
+                        self.reels_pending_step = false;
+                        self.push_toast("Нет новых рекомендаций. Повтори позже или обнови ленту.");
+                    } else {
+                        self.reels_retry = None;
+                        self.reels_updated_at = Some(Instant::now());
+                        remember_reels(&mut self.reels_recent, &fresh);
+                        if !append {
+                            self.reels_tracks.clear();
                             self.reels_index = 0;
+                            self.reels_base = 0;
+                            self.reels_pending_step = false;
                         }
+                        self.reels_tracks.extend(fresh);
+                        let trim = reels_trim(self.reels_tracks.len(), self.reels_index);
+                        self.reels_tracks.drain(..trim);
+                        self.reels_base += trim;
+                        self.reels_index -= trim;
                     }
                 }
-                AsyncMessage::PlaylistsLoaded(res) => {
+                AsyncMessage::PlaylistsLoaded(generation, res) => {
+                    if generation != self.api.session_generation() { return; }
                     self.loading_playlists = false;
                     match res {
                         Ok(pls) => self.playlists = pls,
@@ -1165,7 +1188,7 @@ impl DataHub {
                     }
                 }
                 AsyncMessage::LiveSearchLoaded(seq, q, res) => {
-                    if seq == self.live_search_seq || self.search_query.trim() == q {
+                    if seq == self.live_search_seq && self.search_query.trim() == q {
                         self.live_search_loading = false;
                         if let Ok(sr) = res {
                             self.live_search_results = sr;
@@ -1967,6 +1990,12 @@ impl DataHub {
         self.selected_friend = None;
         self.friend_activity.clear();
         self.reels_tracks.clear();
+        self.reels_recent.clear();
+        self.reels_pending_step = false;
+        self.reels_retry = None;
+        self.reels_base = 0;
+        self.reels_updated_at = None;
+        self.reels_round = 0;
         self.reels_index = 0;
         self.comments.clear();
         self.comments_pending.clear();
@@ -1983,6 +2012,7 @@ impl DataHub {
         self.loading_stream = false;
         self.loading_likes = false;
         self.loading_playlists = false;
+        self.last_failed_like = None;
         self.loading_history = false;
         self.loading_search = false;
         self.live_search_loading = false;
@@ -2451,9 +2481,15 @@ impl DataHub {
         self.loading_playlists = true;
         let api = self.api.clone();
         let inbox = self.inbox.clone();
+        let generation = api.session_generation();
         self.rt.spawn(async move {
-            let res = api.get_my_playlists(30).await.map_err(|e| e.to_string());
-            inbox.send(AsyncMessage::PlaylistsLoaded(res));
+            let mut res = api.get_my_playlists(30).await;
+            if res.as_ref().is_err_and(|e| e.to_string().to_lowercase().contains("timeout")) {
+                tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+                if generation == api.session_generation() { res = api.get_my_playlists(30).await; }
+            }
+            let res = res.map_err(|e| e.to_string());
+            inbox.send(AsyncMessage::PlaylistsLoaded(generation, res));
         });
     }
 
@@ -2558,10 +2594,11 @@ impl DataHub {
         self.live_search_loading = true;
         let api = self.api.clone();
         let inbox = self.inbox.clone();
-        self.rt.spawn(async move {
+        if let Some(task) = self.live_search_task.take() { task.abort(); }
+        self.live_search_task = Some(self.rt.spawn(async move {
             let res = api.search(&q, 7).await.map_err(|e| e.to_string());
             inbox.send(AsyncMessage::LiveSearchLoaded(seq, q, res));
-        });
+        }));
     }
 
     pub fn run_search(&mut self) {
@@ -2656,7 +2693,8 @@ impl DataHub {
         if target == NavPage::Friends && self.social.followings.is_empty() && !self.loading_social {
             self.load_social();
         }
-        if target == NavPage::Reels && self.reels_tracks.is_empty() && !self.loading_reels {
+        if target == NavPage::Reels && !self.loading_reels
+            && (self.reels_tracks.is_empty() || self.reels_updated_at.is_some_and(|t| t.elapsed().as_secs() >= 900)) {
             self.load_reels(false);
         }
     }
@@ -2810,28 +2848,31 @@ impl DataHub {
         if self.loading_reels {
             return;
         }
+        if self.reels_retry.is_some_and(|at| Instant::now() < at) { return; }
         self.loading_reels = true;
-        let mut seeds: Vec<u64> = self.likes.iter().take(5).map(|t| t.id).collect();
+        let round = self.reels_round;
+        self.reels_round = round.wrapping_add(1);
+        let mut seeds: Vec<u64> = self.reels_tracks.iter().rev().take(24).map(|t| t.id).collect();
+        seeds.extend(self.likes.iter().take(80).map(|t| t.id));
         let mut exclude: HashSet<u64> = self.reels_tracks.iter().map(|t| t.id).collect();
-        for &id in &self.liked_ids {
-            exclude.insert(id);
-        }
+        exclude.extend(self.reels_recent.iter().copied());
+        exclude.extend(self.liked_ids.iter().copied());
         let api = self.api.clone();
         let inbox = self.inbox.clone();
         self.rt.spawn(async move {
-            if seeds.is_empty() {
-                seeds = api
-                    .storage()
-                    .list_play_history()
-                    .into_iter()
-                    .take(5)
-                    .map(|r| r.track_id)
-                    .collect();
-            }
-            let res = api
-                .get_discovery_reels(&seeds, &exclude, 20)
-                .await
-                .map_err(|e| e.to_string());
+            seeds.extend(api.storage().list_play_history().into_iter().take(40).map(|r| r.track_id));
+            let mut ids = HashSet::new();
+            seeds.retain(|id| *id != 0 && *id < (1u64<<63) && ids.insert(*id));
+            let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default().as_nanos() as u64 ^ round as u64;
+            use std::hash::{BuildHasher, RandomState};
+            let random = RandomState::new();
+            seeds.sort_by_cached_key(|id| random.hash_one((nonce,*id)));
+            let res = api.get_discovery_reels(&seeds, &exclude, 20).await
+                .map(|mut tracks| {
+                    tracks.sort_by_cached_key(|t| random.hash_one((t.id,nonce)));
+                    tracks
+                }).map_err(|e| e.to_string());
             inbox.send(AsyncMessage::ReelsLoaded(append, res));
         });
     }
@@ -3358,8 +3399,12 @@ impl DataHub {
     }
 
     pub fn retry_last_failed_like(&mut self) {
-        if let Some((track, _desired)) = self.last_failed_like.take() {
-            self.toggle_like(&track);
+        if let Some((track, desired)) = self.last_failed_like.take() {
+            if self.social_pending.contains(&(SocialKind::Like, track.id)) {
+                self.last_failed_like = Some((track, desired));
+            } else if self.liked_ids.contains(&track.id) != desired {
+                self.toggle_like(&track);
+            }
         }
     }
 
@@ -3908,5 +3953,66 @@ mod net_config_and_local_playlist_tests {
 
         drop(hub);
         let _ = std::fs::remove_dir_all(&root);
+    }
+}
+
+
+fn fresh_reels(
+    candidates: Vec<Track>,
+    active: &[Track],
+    recent: &std::collections::VecDeque<u64>,
+    liked: &HashSet<u64>,
+) -> Vec<Track> {
+    let mut seen: HashSet<_> = active.iter().map(|t| t.id).collect();
+    seen.extend(recent.iter().copied());
+    candidates.into_iter().filter(|t| {
+        t.id != 0 && !t.is_snip() && !t.is_geo_blocked()
+            && !liked.contains(&t.id) && seen.insert(t.id)
+    }).collect()
+}
+
+fn remember_reels(recent: &mut std::collections::VecDeque<u64>, fresh: &[Track]) {
+    recent.extend(fresh.iter().map(|t| t.id));
+    while recent.len() > 600 {
+        recent.pop_front();
+    }
+}
+
+fn reels_trim(len: usize, index: usize) -> usize {
+    len.saturating_sub(100).min(index.saturating_sub(20))
+}
+
+#[cfg(test)]
+mod discovery_regressions {
+    use super::*;
+
+    fn track(id: u64) -> Track {
+        Track { id, duration: 180_000, ..Default::default() }
+    }
+
+    #[test]
+    fn refresh_excludes_likes_recent_and_duplicates() {
+        let fresh = fresh_reels((1..=5).chain([5]).map(track).collect(),
+            &[track(1)], &[2,3].into(), &HashSet::from([4]));
+        assert_eq!(fresh.iter().map(|t| t.id).collect::<Vec<_>>(), vec![5]);
+    }
+
+    #[test]
+    fn long_scroll_preserves_current_card_and_bounds_memory() {
+        let mut active = Vec::new();
+        let mut recent = Default::default();
+        for page in 0..100 {
+            let start = page * 20 + 1;
+            let batch: Vec<_> = (start..start+20).map(track).collect();
+            remember_reels(&mut recent, &batch);
+            let index = active.len().saturating_sub(8);
+            active.extend(batch);
+            let current = active[index].id;
+            let trim = reels_trim(active.len(), index);
+            active.drain(..trim);
+            assert_eq!(active[index-trim].id, current);
+            assert!(active.len() <= 100 && recent.len() <= 600);
+        }
+        assert_eq!(recent.front(), Some(&1401));
     }
 }

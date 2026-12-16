@@ -104,7 +104,7 @@ fn main() {
             } else if safe_mode {
                 wgpu::Backends::VULKAN | wgpu::Backends::GL
             } else {
-                wgpu::Backends::DX12 | wgpu::Backends::VULKAN | wgpu::Backends::GL
+                wgpu::Backends::DX12 | wgpu::Backends::GL
             };
             setup.power_preference = wgpu::PowerPreference::LowPower;
         }

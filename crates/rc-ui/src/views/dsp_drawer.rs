@@ -104,7 +104,7 @@ pub fn render_dsp_drawer(
                     ui,
                     "dsp_main_help",
                     loc(
-                        "Real-time 32-bit float DSP chain: Preamp -> 10-Band EQ -> Sub-Bass -> Treble -> Lo-Fi -> Stereo Width -> Reverb -> Compressor -> Limiter.",
+                        "Real-time 32-bit float DSP chain: Preamp -> 10-Band EQ -> Sub-Bass -> Treble -> Lo-Fi -> Stereo Width -> Reverb -> Compressor -> Normalization -> Volume -> Limiter.",
                         "Живая 32-bit обработка звука в реальном времени: Предусиление -> 10-полосный EQ -> Sub-Bass -> Воздух/Верха -> Lo-Fi -> Ширина стерео -> Реверберация -> Компрессор -> Мягкий лимитер без клиппинга.",
                     ),
                 );
@@ -200,6 +200,38 @@ pub fn render_dsp_drawer(
                 .auto_shrink([false, true])
                 .show(ui, |ui| {
                     changed |= sound_presets(ui,storage,&mut cfg);
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(loc("Reset EQ to", "Сброс EQ на"));
+                        for count in [10,15,31] {
+                            if ui.button(count.to_string()).clicked() {
+                                cfg.set_band_count(count);
+                                changed = true;
+                            }
+                        }
+                    });
+                    ui.collapsing("Equalizer APO · PK", |ui| {
+                        let key = ui.scope_id().with("apo");
+                        let mut text = ui.data_mut(|d| d.remove_temp::<String>(key)).unwrap_or_default();
+                        ui.text_edit_multiline(&mut text);
+                        if ui.button(loc("Apply", "Применить")).clicked() {
+                            match cfg.import_apo(&text) {
+                                Ok(()) => { changed = true; text.clear(); }
+                                Err(msg) => { ui.colored_label(Color32::LIGHT_RED, msg); }
+                            }
+                        }
+                        ui.data_mut(|d| d.insert_temp(key,text));
+                    });
+                    if cfg.extra_count > 0 {
+                        ui.collapsing(format!("EQ · 11–{}",10+cfg.extra_count.min(21)), |ui| {
+                            for [hz,gain,q] in cfg.extra_eq.iter_mut().take(cfg.extra_count) {
+                                ui.horizontal_wrapped(|ui| {
+                                    changed |= ui.add(egui::DragValue::new(hz).range(20.0..=20000.0).suffix(" Hz")).changed();
+                                    changed |= ui.add(egui::Slider::new(gain,-12.0..=12.0).suffix(" dB")).changed();
+                                    changed |= ui.add(egui::DragValue::new(q).range(0.3..=8.0).speed(0.01).prefix("Q ")).changed();
+                                });
+                            }
+                        });
+                    }
                     ui.collapsing(loc("Parametric EQ", "Параметрический EQ · частота и ширина полосы"), |ui| {
                         ui.label(loc("Lower Q widens the band", "Чем ниже Q, тем шире полоса. Двойной щелчок по графику сбрасывает усиление."));
                         let (rect,resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(),132.0),Sense::click_and_drag());

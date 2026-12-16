@@ -79,7 +79,9 @@ pub fn render_command_palette(
 
     // Also search user's liked tracks when query has >= 2 chars
     if q.len() >= 2 {
-        for tr in hub.likes.iter().take(400) {
+        let mut seen = std::collections::HashSet::new();
+        for tr in hub.likes.iter().take(400).chain(hub.history.iter()).chain(hub.reels_tracks.iter()) {
+            if !seen.insert(tr.id) { continue; }
             if tr.title.to_lowercase().contains(&q)
                 || tr.user.display_name().to_lowercase().contains(&q)
             {
@@ -377,6 +379,16 @@ fn build_static_entries(theme: &UiThemeState) -> Vec<PaletteEntry> {
             title: "Перейти: Поиск".to_string(),
             category: "Навигация",
             cmd: PaletteCommand::Navigate(NavPage::Search),
+        },
+        PaletteEntry {
+            title: "Рилсы · Discovery".to_string(),
+            category: "Навигация",
+            cmd: PaletteCommand::Navigate(NavPage::Reels),
+        },
+        PaletteEntry {
+            title: "Статистика · Wrapped".to_string(),
+            category: "Навигация",
+            cmd: PaletteCommand::Navigate(NavPage::Stats),
         },
         PaletteEntry {
             title: "Перейти: Настройки".to_string(),

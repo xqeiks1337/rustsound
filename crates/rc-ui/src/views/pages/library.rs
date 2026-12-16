@@ -348,7 +348,30 @@ pub(super) fn render_library_page(
                     ui.spinner();
                 } else {
                     let h = hub.history_arc();
-                    draw_track_collection(ui, &h, hub, audio, snap, images, vis);
+                    let key = ui.scope_id().with("history_mix");
+                    let mut mode = ui.data(|d| d.get_temp::<usize>(key)).unwrap_or_default();
+                    ui.horizontal_wrapped(|ui| {
+                        for (n, name) in [loc("All", "Все"), loc("Liked", "Любимые"),
+                            loc("Rediscover", "Не в лайках"), loc("Long mixes", "Миксы от 15 мин"),
+                            loc("Artist mix", "По одному от артиста")].iter().enumerate() {
+                            ui.selectable_value(&mut mode, n, *name);
+                        }
+                    });
+                    ui.data_mut(|d| d.insert_temp(key,mode));
+                    ui.add_space(10.0);
+                    if mode == 0 {
+                        draw_track_collection(ui, &h, hub, audio, snap, images, vis);
+                    } else {
+                        let mut artists = std::collections::HashSet::new();
+                        let tracks: Vec<_> = h.iter().filter(|t| match mode {
+                            1 => hub.liked_ids.contains(&t.id),
+                            2 => !hub.liked_ids.contains(&t.id),
+                            3 => t.duration >= 900_000,
+                            _ => artists.insert(t.user.id),
+                        }).cloned().collect();
+                        if tracks.is_empty() { ui.label(loc("No matches", "Нет подходящих треков")); }
+                        draw_track_collection(ui, &tracks, hub, audio, snap, images, vis);
+                    }
                 }
                 ui.add_space(96.0);
             }

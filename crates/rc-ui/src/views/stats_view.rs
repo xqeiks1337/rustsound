@@ -243,6 +243,14 @@ pub fn render_stats_page(
                 return;
             }
 
+            ui.label(txt_med(format!(
+                "{} · {} {} · {:.1} {}",
+                loc("Listening summary", "Итоги прослушивания"), s.unique_tracks,
+                loc("unique tracks", "уникальных треков"),
+                s.total_minutes as f64 / s.total_plays as f64,
+                loc("min per play", "мин за прослушивание")
+            ), 14.0, text_secondary));
+            ui.add_space(10.0);
             // Hero Wrapped KPI Cards: строго чёрно-белая + оранжевый акцент (ни одного фиолетового/зелёного/красного!)
             let kpi_w = ((ui.available_width() - 36.0) / 4.0).clamp(160.0, 260.0);
             ui.horizontal_wrapped(|ui| {

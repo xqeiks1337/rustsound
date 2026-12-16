@@ -1290,7 +1290,7 @@ fn main() -> eframe::Result<()> {
     let mut wgpu_config = egui_wgpu::WgpuConfiguration::default();
     if let egui_wgpu::WgpuSetup::CreateNew(ref mut setup) = wgpu_config.wgpu_setup {
         setup.instance_descriptor.backends =
-            wgpu::Backends::DX12 | wgpu::Backends::VULKAN | wgpu::Backends::GL;
+            wgpu::Backends::DX12 | wgpu::Backends::GL;
         setup.instance_descriptor.flags = wgpu::InstanceFlags::empty();
         setup.power_preference = wgpu::PowerPreference::LowPower;
     }

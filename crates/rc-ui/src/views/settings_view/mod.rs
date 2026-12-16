@@ -221,10 +221,12 @@ pub fn render_settings_view(
                         }
                     });
                     ui.add_space(6.0);
+                    let frosted = theme.mode == UiMode::CustomGlassStudio
+                        && extras.glass_layout.background_mode == GlassBackgroundMode::AcrylicGlass;
                     if pill_btn(
                         ui,
                         "settings_frosted_glass",
-                        loc("Enable frosted glass", "Включить матовое стекло"),
+                        if frosted { loc("Disable frosted glass", "Выключить матовое стекло") } else { loc("Enable frosted glass", "Включить матовое стекло") },
                         None,
                         Vec2::new(0.0, 32.0),
                         seg_bg,
@@ -236,9 +238,12 @@ pub fn render_settings_view(
                     .clicked()
                     {
                         theme.mode = UiMode::CustomGlassStudio;
-                        theme.studio = CustomStudioConfig::preset_obsidian_arc();
-                        extras.glass_layout.background_mode = GlassBackgroundMode::AcrylicGlass;
-                        hub.prefs.transparent_window = true;
+                        extras.glass_layout.background_mode = if frosted {
+                            GlassBackgroundMode::Wallpaper
+                        } else {
+                            GlassBackgroundMode::AcrylicGlass
+                        };
+                        hub.prefs.transparent_window = !frosted;
                         hub.save_prefs();
                         extras.layout_dirty = true;
                         studio_drawer.fonts_dirty = true;
@@ -1952,6 +1957,9 @@ pub fn render_settings_view(
                         }
                         ui.add_space(8.0);
                         if *discord_enabled {
+                            if let Some(track) = audio.snapshot().current_track {
+                                ui.label(txt_med(format!("{} · {}", track.title, track.user.display_name()), 13.0, text_primary));
+                            }
                             use rc_audio::discord::DiscordStatus;
                             let label = match audio.discord_status() {
                                 DiscordStatus::Disabled => loc("Disabled", "Выключено"),

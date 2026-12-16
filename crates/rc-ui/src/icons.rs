@@ -559,8 +559,8 @@ pub fn draw_icon(painter: &Painter, rect: Rect, icon: Icon, color: Color32) {
             line((13.8, 10.0), (13.8, 16.5));
         }
         Icon::Refresh => {
-            draw_arc(painter, pt(12.0, 12.0), s * 0.31, -2.3, 2.2, stroke);
-            poly(&[(15.5, 4.2), (18.5, 7.0), (14.8, 8.6)], false);
+            draw_arc(painter, pt(12.0, 12.0), s * 0.35, 0.25, 5.65, stroke);
+            poly(&[(19.0, 2.5), (19.0, 7.5), (14.0, 7.5)], false);
         }
         Icon::Pin => {
             // Иконка "Картинка в картинке / Мини-плеер"

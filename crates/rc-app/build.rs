@@ -46,7 +46,7 @@ fn main() {
         res.set("ProductName", "Rustsound");
         res.set(
             "FileDescription",
-            "Rustsound вЂ” Native SoundCloud Desktop Client",
+            "Rustsound - Native SoundCloud Desktop Client",
         );
         let _ = res.compile();
     }

@@ -134,6 +134,7 @@ fn track_activity(track: &Track, playing: bool, position_secs: f64, now: u64) ->
     let mut activity = json!({
         "type": 2,
         "details": title,
+        "status_display_type": 2,
         "state": artist,
         "assets": {
             "large_image": large_image,
@@ -355,6 +356,7 @@ mod tests {
             ..Track::default()
         };
         let activity = track_activity(&track, true, 75.8, 1000);
+        assert_eq!(activity["status_display_type"], 2);
         assert_eq!(activity["details"], "Example track");
         assert_eq!(activity["timestamps"], json!({"start": 925, "end": 1135}));
         assert_eq!(

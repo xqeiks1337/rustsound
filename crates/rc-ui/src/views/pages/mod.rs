@@ -224,7 +224,7 @@ fn render_home_page(
                                 "home_refresh",
                                 Icon::Refresh,
                                 Vec2::splat(36.0),
-                                19.0,
+                                22.0,
                                 Color32::TRANSPARENT,
                                 vis.surface_hover,
                                 vis.text_secondary,

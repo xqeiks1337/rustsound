@@ -217,8 +217,8 @@ pub(super) fn draw_borderless_playlist_row(
         .show(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 18.0;
-                for pl in playlists {
-                    draw_borderless_playlist_tile(ui, pl, hub, images, vis);
+                for (slot, pl) in playlists.iter().enumerate() {
+                    ui.push_id((salt,slot), |ui| draw_borderless_playlist_tile(ui, pl, hub, images, vis));
                 }
             });
         });
@@ -248,7 +248,7 @@ pub(super) fn draw_borderless_playlist_tile(
             false,
         );
         let resp = ui.interact(art_rect, ui.scope_id().with(("bpl", pl.id)), Sense::click());
-        if resp.hovered() {
+        if resp.hovered() && ui.rect_contains_pointer(art_rect) {
             ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
             ui.painter().rect_filled(
                 art_rect,

@@ -381,7 +381,7 @@ pub fn compute_frame_pacing(input: FrameScheduleInput) -> FramePacing {
         if input.widgets_active && input.playing_audio {
             return FramePacing::AfterMs(50);
         }
-        return FramePacing::AfterMs(if input.playing_audio { 250 } else { 1000 });
+        return FramePacing::AfterMs(if input.playing_audio { 1000 } else { 2000 });
     }
 
     if input.has_pending_work {

@@ -1267,7 +1267,12 @@ impl SoundCloudApi {
             let (owned, liked) = tokio::join!(self.get_oauth_value(&owned), self.get_oauth_value(&liked));
             anyhow::ensure!(self.session_generation() == generation, "Аккаунт изменился");
             let mut ids = HashSet::new();
-            return Ok([owned?, liked?].into_iter()
+            let pages = match (owned, liked) {
+                (Ok(a), Ok(b)) => vec![a,b],
+                (Ok(page), Err(_)) | (Err(_), Ok(page)) => vec![page],
+                (Err(err), Err(_)) => return Err(err),
+            };
+            return Ok(pages.into_iter()
                 .flat_map(|mut value| {
                     value.as_array_mut().map(std::mem::take).or_else(|| {
                         value.get_mut("collection")?.as_array_mut().map(std::mem::take)
@@ -1568,6 +1573,7 @@ impl SoundCloudApi {
             {
                 let ids: Vec<u64> = items.iter().map(|t| t.id).collect();
                 if can_confirm_like_from_first_page(&ids, 30, track_id, like) == Some(true) {
+                    self.require_account(user_id)?;
                     let _ = self.storage.set_social_id(user_id, SocialKind::Like, track_id, like);
                     return Ok(());
                 }
@@ -2395,7 +2401,7 @@ impl SoundCloudApi {
         let mut out = Vec::new();
         let mut seen: HashSet<u64> = exclude_ids.clone();
 
-        for &sid in seed_track_ids.iter().take(4) {
+        for &sid in seed_track_ids.iter().take(6) {
             if sid == 0 || (sid & 0x8000_0000_0000_0000) != 0 {
                 continue;
             }
@@ -2415,7 +2421,7 @@ impl SoundCloudApi {
         if out.len() < limit
             && let Ok(charts) = self
                 .get_public_api_value(
-                    "/charts?kind=trending&genre=soundcloud%3Agenres%3Aall-music&limit=30",
+                    "/charts?kind=trending&genre=soundcloud%3Agenres%3Aall-music&limit=100",
                 )
                 .await
             && let Some(arr) = charts.get("collection").and_then(|c| c.as_array())

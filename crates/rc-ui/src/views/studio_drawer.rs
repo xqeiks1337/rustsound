@@ -279,8 +279,8 @@ fn draw_glass_tab(
             if let Some(rgb) = pixel {
                 ui.colored_label(Color32::from_rgb(rgb[0],rgb[1],rgb[2]),format!("■  #{:02X}{:02X}{:02X}",rgb[0],rgb[1],rgb[2]));
             }
-            ui.label("Наведи на цвет и нажми Enter. Esc — отмена.");
-            let accept = ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Enter));
+            ui.label("Выбери цвет кликом или нажми Enter. Esc — отмена.");
+            let accept = ui.input(|i| i.pointer.primary_pressed()) || ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Enter));
             if accept || ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
                 ui.data_mut(|d| d.remove::<usize>(target));
                 if accept && let Some(rgb) = pixel {
@@ -705,6 +705,30 @@ fn draw_layout_tab(
 ) -> bool {
     let mut changed = false;
 
+    ui.collapsing("Мои раскладки", |ui| {
+        let key = ui.scope_id().with("profile_name");
+        let mut name = ui.data_mut(|d| d.remove_temp::<String>(key)).unwrap_or_default();
+        ui.add(egui::TextEdit::singleline(&mut name).hint_text("Название").char_limit(48));
+        let overwrite = glass_layout.profiles.iter().any(|p| p.name == name.trim());
+        if ui.add_enabled(!name.trim().is_empty(), egui::Button::new(if overwrite {
+            "Обновить раскладку"
+        } else { "Сохранить раскладку" })).clicked() {
+            glass_layout.save_profile(name.clone());
+            *layout_dirty = true;
+        }
+        let mut selected = None;
+        for profile in &glass_layout.profiles {
+            if ui.selectable_label(profile.name == glass_layout.active_profile, &profile.name).clicked() {
+                selected = Some(profile.name.clone());
+            }
+        }
+        if let Some(value) = selected {
+            glass_layout.load_profile(&value);
+            name = value;
+            *layout_dirty = true;
+        }
+        ui.data_mut(|d| d.insert_temp(key,name));
+    });
     if toggle_row(
         ui,
         "st_edit_grid",
@@ -773,7 +797,7 @@ fn draw_layout_tab(
             *layout_dirty = true;
         }
         ui.add_space(6.0);
-        *layout_dirty |= slider_row(
+        if slider_row(
             ui,
             "st_pl_h",
             "Высота капсулы",
@@ -782,14 +806,14 @@ fn draw_layout_tab(
             accent,
             text_p,
             text_s,
-        );
+        ) { s.compact_player = false; changed = true; *layout_dirty = true; }
         let mut w_val = p_cfg.custom_extent.unwrap_or(p_cfg.size[0]);
         if slider_row(
             ui,
             "st_pl_w",
             "Ширина капсулы",
             &mut w_val,
-            220.0..=1200.0,
+            520.0..=1200.0,
             accent,
             text_p,
             text_s,
