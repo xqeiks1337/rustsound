@@ -16,6 +16,35 @@ use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, 
 // High-resolution master logo (preserves exact aspect ratio when rendered to icons & taskbar)
 const LOGO_HD_PNG: &[u8] = include_bytes!("../../rc-ui/assets/logo_hd.png");
 
+// A minimized winit window may stop receiving frames altogether.
+// Ask Windows to reclaim cold resident pages once per idle period,
+// never during active playback or on every background tick.
+#[cfg(all(feature = "egui-ui", not(feature = "gpui-ui")))]
+fn watch_idle_window(hwnd: isize, snapshot: Arc<Mutex<TrayMenuSnapshot>>) {
+    use std::time::Duration;
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, SetProcessWorkingSetSize};
+    use windows_sys::Win32::UI::WindowsAndMessaging::IsWindow;
+
+    let _ = std::thread::Builder::new().name("idle-memory".into()).spawn(move || {
+        let mut idle_ticks = 0u8;
+        loop {
+            std::thread::sleep(Duration::from_secs(2));
+            if unsafe { IsWindow(hwnd as *mut _) } == 0 {
+                break;
+            }
+            if !rc_ui::win_dwm::is_window_hidden_or_minimized(hwnd) || snapshot.lock().is_playing {
+                idle_ticks = 0;
+                continue;
+            }
+            idle_ticks = idle_ticks.saturating_add(1);
+            if idle_ticks == 5 {
+                // Both sentinel values trim the working set without setting a permanent cap.
+                unsafe { SetProcessWorkingSetSize(GetCurrentProcess(), usize::MAX, usize::MAX); }
+            }
+        }
+    });
+}
+
 fn main() {
     crash::install_crash_hook();
     let _ = tracing_subscriber::fmt()
@@ -138,6 +167,8 @@ fn main() {
                 "Rustsound",
                 native_options,
                 Box::new(move |cc| {
+                    let hwnd = rc_ui::win_dwm::extract_hwnd(cc);
+                    let idle_snapshot = tray_snap_for_app.clone();
                     let egui_ctx = cc.egui_ctx.clone();
                     *wake_for_app.lock() = Some(Arc::new(move || egui_ctx.request_repaint()));
                     let app = RustsoundApp::launch(
@@ -151,6 +182,9 @@ fn main() {
                         *init_error.lock() = Some(format!("{error:#}"));
                         Box::<dyn std::error::Error + Send + Sync>::from(error)
                     })?;
+                    if hwnd != 0 {
+                        watch_idle_window(hwnd, idle_snapshot);
+                    }
                     Ok(app)
                 }),
             )
