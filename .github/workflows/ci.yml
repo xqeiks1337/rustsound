@@ -1,0 +1,76 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  rust-egui:
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Setup Rust stable
+        run: |
+          rustup default stable-x86_64-pc-windows-msvc
+          rustup component add clippy
+          rustc --version
+          cargo --version
+      - name: Check workspace (egui-ui)
+        run: cargo check --workspace --all-targets --locked
+      - name: Clippy strict (egui-ui)
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - name: Test workspace (egui-ui)
+        run: cargo test --workspace --locked
+
+  rust-gpui:
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Setup Rust stable
+        run: |
+          rustup default stable-x86_64-pc-windows-msvc
+          rustup component add clippy
+      - name: Check gpui-ui feature
+        run: cargo check -p rc-app --no-default-features --features gpui-ui --all-targets --locked
+      - name: Clippy strict (gpui-ui)
+        run: cargo clippy -p rc-app -p rc-gpui --no-default-features --features gpui-ui --all-targets --locked -- -D warnings
+      - name: Test gpui-ui crates
+        run: cargo test -p rc-ui-core -p rc-gpui --locked
+
+  rust-installer:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Setup Rust stable
+        run: |
+          rustup default stable-x86_64-pc-windows-msvc
+          rustup component add clippy
+      - name: Check & Clippy rc-installer
+        run: |
+          cargo check -p rc-installer --all-targets --locked
+          cargo clippy -p rc-installer --all-targets --locked -- -D warnings
+
+  oauth-broker:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Run OAuth broker tests
+        working-directory: oauth-broker
+        run: python3 -m unittest -v test_server.py

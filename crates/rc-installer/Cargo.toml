@@ -1,0 +1,28 @@
+[package]
+name = "rc-installer"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Native pure-Rust GUI installer & uninstaller for Rustsound (zero external dependencies)"
+
+[[bin]]
+name = "Rustsound-Setup"
+path = "src/main.rs"
+
+[dependencies]
+eframe.workspace = true
+egui.workspace = true
+egui-wgpu.workspace = true
+image.workspace = true
+flate2.workspace = true
+dirs.workspace = true
+rfd.workspace = true
+anyhow.workspace = true
+raw-window-handle.workspace = true
+windows-sys.workspace = true
+windows.workspace = true
+
+[build-dependencies]
+flate2.workspace = true
+winresource = "0.1"

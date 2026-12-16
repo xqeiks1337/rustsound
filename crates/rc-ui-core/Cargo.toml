@@ -1,0 +1,25 @@
+[package]
+name = "rc-ui-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "UI-agnostic shared state, domain controllers, telemetry, animations, i18n, prefs, themes, and Windows helpers for Rustsound (egui & GPUI)"
+
+[features]
+default = ["local-asr"]
+local-asr = []
+
+[dependencies]
+rc-net.workspace = true
+rc-core.workspace = true
+rc-audio.workspace = true
+tokio.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+anyhow.workspace = true
+base64.workspace = true
+flate2.workspace = true
+parking_lot.workspace = true
+tracing.workspace = true
+windows-sys.workspace = true

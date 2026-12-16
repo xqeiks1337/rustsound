@@ -1,0 +1,37 @@
+[package]
+name = "rc-ui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Dual-mode GPU UI for Rustsound (Mode 1: SoundCloud Classic, Mode 2: DX12/11 Liquid Glass Studio with Live Theme & Layout Constructor)"
+
+[features]
+default = ["local-asr"]
+local-asr = ["dep:rc-asr"]
+
+[dependencies]
+rc-net.workspace = true
+rc-core.workspace = true
+rc-asr = { workspace = true, optional = true }
+rc-audio.workspace = true
+rc-ui-core.workspace = true
+eframe.workspace = true
+egui.workspace = true
+egui-wgpu.workspace = true
+bytemuck.workspace = true
+image.workspace = true
+tokio.workspace = true
+bytes.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+base64.workspace = true
+flate2.workspace = true
+parking_lot.workspace = true
+rfd.workspace = true
+raw-window-handle.workspace = true
+windows-sys.workspace = true
+windows.workspace = true
+tracing.workspace = true
+anyhow.workspace = true
+

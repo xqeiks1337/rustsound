@@ -1,0 +1,27 @@
+[package]
+name = "rc-audio"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Native Rust audio streaming, Symphonia+CPAL engine, live DSP (10-band EQ, Bass Boost, Slowed+Reverb, Nightcore, FFT), Windows SMTC, and Discord RPC"
+
+[dependencies]
+rc-net.workspace = true
+rc-core.workspace = true
+tokio.workspace = true
+http.workspace = true
+bytes.workspace = true
+bytemuck.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+anyhow.workspace = true
+tracing.workspace = true
+parking_lot.workspace = true
+symphonia.workspace = true
+symphonia-opus = "0.1.1"
+cpal.workspace = true
+rustfft.workspace = true
+url.workspace = true
+windows-sys.workspace = true
+windows.workspace = true

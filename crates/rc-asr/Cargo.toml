@@ -1,0 +1,20 @@
+[package]
+name = "rc-asr"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "High-accuracy local vocal alignment and transcription engine (whisper.cpp OpenBLAS + vocal isolation + DTW word timestamps)"
+
+[dependencies]
+rc-net.workspace = true
+ring = "0.17"
+rc-core.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+anyhow.workspace = true
+tracing.workspace = true
+parking_lot.workspace = true
+tokio.workspace = true
+flate2.workspace = true
+windows-sys.workspace = true

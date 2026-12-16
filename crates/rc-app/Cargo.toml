@@ -1,0 +1,36 @@
+[package]
+name = "rc-app"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Rustsound native Windows desktop executable (DirectX 12 / 11 + Tray)"
+
+[[bin]]
+name = "rustsound"
+path = "src/main.rs"
+
+[features]
+default = ["egui-ui"]
+egui-ui = ["dep:rc-ui", "dep:eframe", "dep:egui", "dep:egui-wgpu"]
+gpui-ui = ["dep:rc-gpui"]
+
+[dependencies]
+rc-core.workspace = true
+rc-ui-core.workspace = true
+rc-ui = { workspace = true, optional = true }
+rc-gpui = { workspace = true, optional = true }
+dirs.workspace = true
+eframe = { workspace = true, optional = true }
+egui = { workspace = true, optional = true }
+egui-wgpu = { workspace = true, optional = true }
+tray-icon.workspace = true
+muda.workspace = true
+image.workspace = true
+parking_lot.workspace = true
+windows-sys.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+
+[build-dependencies]
+winresource = "0.1"

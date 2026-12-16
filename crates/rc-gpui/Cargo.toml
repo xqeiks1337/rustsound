@@ -1,0 +1,25 @@
+[package]
+name = "rc-gpui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "GPUI 0.3.0 hardware-accelerated desktop UI for Rustsound (Direct3D 11 + DirectComposition + WARP fallback)"
+
+[features]
+default = ["local-asr"]
+local-asr = ["rc-ui-core/local-asr"]
+
+[dependencies]
+rc-net.workspace = true
+rc-core.workspace = true
+rc-audio.workspace = true
+rc-ui-core.workspace = true
+gpui.workspace = true
+gpui_platform_windows.workspace = true
+image.workspace = true
+tokio.workspace = true
+parking_lot.workspace = true
+rfd.workspace = true
+tracing.workspace = true
+anyhow.workspace = true

@@ -1,0 +1,11 @@
+[build]
+# Start downstream crate compilation as soon as metadata (.rmeta) is emitted
+pipelining = true
+incremental = true
+
+[net]
+git-fetch-with-cli = true
+
+[target.x86_64-pc-windows-msvc]
+# Statically link the MSVC runtime so Setup & App run on clean Windows 10 Lite / LTSC without VC++ Redistributable.
+rustflags = ["-C", "target-feature=+crt-static"]

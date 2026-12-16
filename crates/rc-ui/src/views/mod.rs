@@ -1,0 +1,13 @@
+pub mod auth_view;
+pub mod command_palette;
+pub mod dsp_drawer;
+pub mod friends_view;
+pub mod lyrics_view;
+pub mod onboarding;
+pub mod pages;
+pub mod queue_modals;
+pub mod reels_view;
+pub mod settings_view;
+pub mod stats_view;
+pub mod studio_drawer;
+pub mod whats_new;

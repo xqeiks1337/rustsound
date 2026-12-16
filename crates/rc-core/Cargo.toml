@@ -1,0 +1,29 @@
+[package]
+name = "rc-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "SoundCloud API v2 client, Ad/Promo filtering, mandatory DPAPI authentication, and SQLite/portable storage"
+
+[dependencies]
+rc-net.workspace = true
+tokio.workspace = true
+symphonia.workspace = true
+futures-util.workspace = true
+http.workspace = true
+bytes.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+anyhow.workspace = true
+tracing.workspace = true
+chrono.workspace = true
+parking_lot.workspace = true
+dirs.workspace = true
+url.workspace = true
+base64.workspace = true
+rusqlite.workspace = true
+windows-sys.workspace = true
+
+ring = "0.17"
+semver = "1"

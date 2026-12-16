@@ -1,0 +1,78 @@
+name: Windows CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  egui-build-test:
+    runs-on: windows-2022
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Rust stable
+        run: |
+          rustup default stable-x86_64-pc-windows-msvc
+          rustup component add clippy
+          rustc --version
+          cargo --version
+      - name: Check & strict Clippy (egui)
+        run: |
+          cargo check --workspace --all-targets --locked
+          cargo clippy --workspace --all-targets --locked -- -D warnings
+      - name: Test workspace
+        run: cargo test --workspace --locked
+      - name: Build egui release binary
+        run: cargo build --release -p rc-app --locked
+
+  gpui-build-test:
+    runs-on: windows-2022
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Rust stable
+        run: |
+          rustup default stable-x86_64-pc-windows-msvc
+          rustup component add clippy
+      - name: Check & strict Clippy (gpui-ui)
+        run: |
+          cargo check -p rc-app --no-default-features --features gpui-ui --all-targets --locked
+          cargo clippy -p rc-app -p rc-gpui --no-default-features --features gpui-ui --all-targets --locked -- -D warnings
+      - name: Build GPUI release binary
+        run: cargo build --release -p rc-app --no-default-features --features gpui-ui --locked
+
+  installer-check:
+    runs-on: windows-2022
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Rust stable
+        run: |
+          rustup default stable-x86_64-pc-windows-msvc
+          rustup component add clippy
+      - name: Check & strict Clippy (installer)
+        run: |
+          cargo check -p rc-installer --all-targets --locked
+          cargo clippy -p rc-installer --all-targets --locked -- -D warnings
+
+  oauth-broker-tests:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Broker unit and mock HTTP tests
+        working-directory: oauth-broker
+        run: python3 -m unittest -v
