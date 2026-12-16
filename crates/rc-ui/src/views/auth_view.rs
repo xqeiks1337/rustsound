@@ -121,8 +121,6 @@ pub fn render_mandatory_auth_screen(ui: &mut Ui, hub: &mut DataHub) {
                     }
 
                     let official = rc_core::oauth::configured();
-                    let automatic = ui.data_mut(|d| *d.get_temp_mut_or_insert_with(
-                        egui::Id::unique("supported_browser"),rc_core::auth::has_supported_login_browser));
                     if official {
                         ui.label(txt_reg(
                             loc(
@@ -152,24 +150,13 @@ pub fn render_mandatory_auth_screen(ui: &mut Ui, hub: &mut DataHub) {
                         ui.label(txt_reg(
                             loc(
                                 "Official OAuth is not configured. Signing in on the website alone cannot connect this app.",
-                                "В этой сборке вход через обычную вкладку недоступен. Используй отдельное окно входа, если оно доступно, или ключ сессии.",
+                                "Откроется обычный браузер с твоими аккаунтами. Для подключения приложения потребуется ключ сессии, поскольку официальный вход ещё не настроен.",
                             ),
                             13.0,
                             muted,
                         ));
-                        if automatic
-                            && ui
-                                .button(loc(
-                                    "Sign in without VPN (isolated bypass window)",
-                                    "Войти в отдельном окне SoundCloud",
-                                ))
-                                .on_hover_text(loc(
-                                    "Fallback: launches a separate temporary browser profile with built-in DPI bypass and automatic session capture.",
-                                    "Запасной вариант: запускает отдельное временное окно со встроенным обходом и автоподхватом сессии.",
-                                ))
-                                .clicked()
-                        {
-                            hub.start_browser_auto_login();
+                        if ui.button(loc("Open SoundCloud in default browser", "Открыть SoundCloud в обычном браузере")).clicked() {
+                            hub.open_signin_page();
                         }
                     }
 
