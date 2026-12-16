@@ -3,7 +3,13 @@ use rc_ui_core::{TrayCommand, TrayMenuSnapshot, UiWakeSlot, wake_ui};
 use std::ffi::c_void;
 use std::sync::{OnceLock, mpsc::Sender};
 
+#[cfg(not(has_tray_fonts))]
+const ONEST_REGULAR_TTF: &[u8] = &[];
+#[cfg(has_tray_fonts)]
 const ONEST_REGULAR_TTF: &[u8] = include_bytes!("../../rc-ui/assets/fonts/Onest-Regular.ttf");
+#[cfg(not(has_tray_fonts))]
+const ONEST_SEMIBOLD_TTF: &[u8] = &[];
+#[cfg(has_tray_fonts)]
 const ONEST_SEMIBOLD_TTF: &[u8] = include_bytes!("../../rc-ui/assets/fonts/Onest-SemiBold.ttf");
 const LOGO_HD_PNG: &[u8] = include_bytes!("../../rc-ui/assets/logo_hd.png");
 
@@ -76,6 +82,7 @@ pub fn enable_win_dark_menus() {
 
 fn ensure_onest_loaded() -> bool {
     *ONEST_REGISTERED.get_or_init(|| {
+        if !cfg!(has_tray_fonts) { return false; }
         #[link(name = "gdi32")]
         unsafe extern "system" {
             fn AddFontMemResourceEx(

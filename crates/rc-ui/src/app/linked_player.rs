@@ -149,8 +149,8 @@ impl RustsoundApp {
                     }
                 }
                 let anchor = drag.id.with("screen_origin");
-                if drag.drag_started() || drag.dragged() {
-                    if let Some(cursor) = crate::win_dwm::cursor_screen() {
+                if (drag.drag_started() || drag.dragged())
+                    && let Some(cursor) = crate::win_dwm::cursor_screen() {
                         let (start, pos) = ui.data_mut(|d| *d.get_temp_mut_or_insert_with(anchor, || (cursor, player.offset)));
                         player.offset = [pos[0] + (cursor[0]-start[0])/scale, pos[1] + (cursor[1]-start[1])/scale];
                         if let Some([x,y]) = player.screen_position(self.hwnd)
@@ -160,7 +160,6 @@ impl RustsoundApp {
                             bind_linked_player(self.hwnd,player);
                         }
                         ui.ctx().request_repaint();
-                    }
                 }
                 if drag.drag_stopped() {
                     ui.data_mut(|d| d.remove::<([f32;2],[f32;2])>(anchor));
