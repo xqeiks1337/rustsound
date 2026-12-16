@@ -84,6 +84,7 @@ pub struct RustsoundApp {
     hub: DataHub,
     audio: Arc<AudioEngine>,
     images: ImageStore,
+    live_wallpaper: crate::live_wallpaper::LiveWallpaperPlayer,
     theme: UiThemeState,
     studio_drawer: StudioDrawerState,
     dsp_open: bool,
@@ -484,6 +485,7 @@ impl RustsoundApp {
                     theme.studio.custom_font_path.clone(),
                 ),
                 theme,
+                live_wallpaper: crate::live_wallpaper::LiveWallpaperPlayer::new(),
                 studio_drawer: StudioDrawerState::default(),
                 dsp_open: false,
                 lyrics_open: false,
@@ -1134,6 +1136,7 @@ impl RustsoundApp {
 
 impl eframe::App for RustsoundApp {
     fn on_exit(&mut self) {
+        self.live_wallpaper.stop();
         self.hub.cancel_whisper();
         crate::win_dwm::unbind_linked_player(self.hwnd);
     }
@@ -1885,10 +1888,19 @@ impl eframe::App for RustsoundApp {
         self.linked_player_visible = self.sync_linked_player(ctx, &snap, live_accent, true);
         // 3. Main interface: Mode 1 (SoundCloud Classic) vs Mode 2 (Custom Glass Studio)
         match self.theme.mode {
-            UiMode::SoundCloudClassic => self.render_classic_mode(root_ui, ctx, &snap),
-            UiMode::CustomGlassStudio => {
-                self.render_custom_glass_mode(root_ui, ctx, &snap, live_accent)
+            UiMode::SoundCloudClassic => {
+                self.live_wallpaper.stop();
+                self.render_classic_mode(root_ui, ctx, &snap);
             }
+            UiMode::CustomGlassStudio => {
+                if self.glass_layout.background_mode != GlassBackgroundMode::Wallpaper {
+                    self.live_wallpaper.stop();
+                }
+                self.render_custom_glass_mode(root_ui, ctx, &snap, live_accent);
+            }
+        }
+        if let Some(err) = self.live_wallpaper.take_error() {
+            self.hub.push_toast(err);
         }
 
         self.draw_overlays(ctx, live_accent);

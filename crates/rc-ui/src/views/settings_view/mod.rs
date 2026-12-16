@@ -1605,6 +1605,65 @@ pub fn render_settings_view(
                             ) {
                                 extras.layout_dirty = true;
                             }
+                            if extras.glass_layout.background_mode == GlassBackgroundMode::Wallpaper {
+                                ui.add_space(8.0);
+                                ui.horizontal_wrapped(|ui| {
+                                    if pill_btn(
+                                        ui,
+                                        "set_pick_wp",
+                                        loc("Pick photo / GIF / video…", "Выбрать фото / GIF / видео…"),
+                                        Some(Icon::Folder),
+                                        Vec2::new(210.0, 30.0),
+                                        seg_bg,
+                                        seg_act,
+                                        text_primary,
+                                        None,
+                                        8.0,
+                                    )
+                                    .clicked()
+                                        && let Some(path) = rfd::FileDialog::new()
+                                            .add_filter(
+                                                "Фон (фото, GIF, видео)",
+                                                crate::live_wallpaper::WALLPAPER_ALL_EXTS,
+                                            )
+                                            .add_filter(
+                                                "Видео и GIF",
+                                                crate::live_wallpaper::WALLPAPER_ANIMATED_EXTS,
+                                            )
+                                            .add_filter("Изображения", &["png", "jpg", "jpeg", "webp"])
+                                            .pick_file()
+                                    {
+                                        let animated = crate::live_wallpaper::is_gif_wallpaper_path(&path)
+                                            || crate::live_wallpaper::is_video_wallpaper_path(&path);
+                                        theme.studio.custom_wallpaper =
+                                            Some(path.to_string_lossy().into_owned());
+                                        theme_changed = true;
+                                        hub.push_toast(if animated {
+                                            "Зацикленный фон (видео/GIF) применён"
+                                        } else {
+                                            "Обои применены к фону"
+                                        });
+                                    }
+                                    if theme.studio.custom_wallpaper.is_some()
+                                        && pill_btn(
+                                            ui,
+                                            "set_clr_wp",
+                                            loc("Reset", "Сбросить"),
+                                            None,
+                                            Vec2::new(92.0, 30.0),
+                                            Color32::TRANSPARENT,
+                                            seg_bg,
+                                            text_secondary,
+                                            Some(card_stroke),
+                                            8.0,
+                                        )
+                                        .clicked()
+                                    {
+                                        theme.studio.custom_wallpaper = None;
+                                        theme_changed = true;
+                                    }
+                                });
+                            }
 
                             ui.add_space(10.0);
                             if toggle_row(

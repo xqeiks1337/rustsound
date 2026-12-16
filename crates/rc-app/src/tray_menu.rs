@@ -991,7 +991,7 @@ unsafe fn render_and_present_layered(hwnd: windows_sys::Win32::Foundation::HWND)
     canvas.fill_round_rect(card_rect, 14.0 * scale, [22, 23, 28, 255]);
     canvas.stroke_round_rect_inside(card_rect, 14.0 * scale, 1.0 * scale.max(1.0), [255, 255, 255, 26]);
 
-    // 2. Header: crisp Rustsound logo + title + v1.1.0 pill
+    // 2. Header: crisp Rustsound logo + title + current-version pill
     let logo_rc = [
         header_rect[0],
         header_rect[1] + px(6.0),

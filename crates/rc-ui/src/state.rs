@@ -67,6 +67,7 @@ pub enum AsyncMessage {
     BrowserLoginStage(u64, rc_core::auth::BrowserLoginStage),
     SessionVerified(u64, Result<UserProfile, rc_core::SessionVerifyError>),
     LoginResult(u64, u64, Result<UserProfile, String>),
+    BrowserPickupResult(u64, u64, bool, Result<(UserProfile, String), String>),
     RepostArchive(u64,Result<(Vec<Track>,Vec<Playlist>),String>),
     BrowserLaunchFailed,
     ChallengeBrowserFailed,
@@ -223,8 +224,11 @@ pub struct DataHub {
     login_attempt_id: u64,
     session_unauthorized_attempts: u8,
     pub token_input: String,
+    pub auth_email_input: String,
+    pub show_cookie_input: bool,
     pub show_login_net_panel: bool,
     pub show_auth_diagnostics: bool,
+    auto_pickup_attempted: bool,
     pub last_failed_like: Option<(Track, bool)>,
     pub last_audio_toast_key: Option<(String, Instant)>,
 
@@ -454,8 +458,11 @@ impl DataHub {
             login_attempt_id: 0,
             session_unauthorized_attempts: 0,
             token_input: String::new(),
+            auth_email_input: String::new(),
+            show_cookie_input: false,
             show_login_net_panel: false,
             show_auth_diagnostics: false,
+            auto_pickup_attempted: false,
             last_failed_like: None,
             last_audio_toast_key: None,
             home_shelves: Vec::new(),
@@ -896,6 +903,47 @@ impl DataHub {
                     self.browser_signin_opened = false;
                     self.browser_login_stage = None;
                     self.auth = AuthPhase::Required { error: Some(e) };
+                }
+                AsyncMessage::BrowserPickupResult(attempt, generation, _, _)
+                    if attempt != self.login_attempt_id
+                        || generation != self.api.session_generation()
+                        || !matches!(self.auth, AuthPhase::SigningIn) => {}
+                AsyncMessage::BrowserPickupResult(_, _, _, Ok((prof, browser))) => {
+                    self.login_task = None;
+                    self.browser_login_stage = None;
+                    self.pending_session_reverify_at = Some(
+                        Instant::now()
+                            + std::time::Duration::from_secs(if self.api.has_refresh_session() {
+                                60
+                            } else {
+                                600
+                            }),
+                    );
+                    self.session_reverify_attempts = 0;
+                    self.token_input.clear();
+                    self.auth_email_input.clear();
+                    self.show_cookie_input = false;
+                    self.browser_signin_opened = false;
+                    self.show_login_net_panel = false;
+                    self.session_unauthorized_attempts = 0;
+                    self.push_toast(format!(
+                        "Аккаунт подхвачен из {browser}: {}",
+                        prof.display_name()
+                    ));
+                    self.auth = AuthPhase::Authenticated(prof);
+                    self.refresh_account_ids();
+                    if !self.api.net().config().keep_local_bridge_running {
+                        self.bridge_handle = None;
+                    }
+                    self.refresh_initial_library();
+                }
+                AsyncMessage::BrowserPickupResult(_, _, silent_if_missing, Err(e)) => {
+                    self.login_task = None;
+                    self.browser_signin_opened = false;
+                    self.browser_login_stage = None;
+                    self.auth = AuthPhase::Required {
+                        error: if silent_if_missing { None } else { Some(e) },
+                    };
                 }
                 AsyncMessage::HomePlaylistLoaded(key, epoch, result) => {
                     self.home_playlist_pending = self.home_playlist_pending.saturating_sub(1);
@@ -1648,6 +1696,74 @@ impl DataHub {
         self.import_retry_queue.clear();
     }
 
+    /// Автоматически подхватывает аккаунт SoundCloud из установленных браузеров Windows.
+    pub fn maybe_auto_pickup_browser_account(&mut self) {
+        if self.auto_pickup_attempted || self.api.has_token() {
+            return;
+        }
+        self.auto_pickup_attempted = true;
+        self.start_browser_cookie_pickup(true);
+    }
+
+    pub fn start_browser_cookie_pickup(&mut self, silent_if_missing: bool) {
+        if matches!(self.auth, AuthPhase::SigningIn | AuthPhase::CheckingSaved) {
+            return;
+        }
+        self.auto_pickup_attempted = true;
+        self.login_attempt_id = self.login_attempt_id.wrapping_add(1);
+        let attempt = self.login_attempt_id;
+        self.pending_session_reverify_at = None;
+        self.browser_signin_opened = false;
+        self.browser_login_stage = Some(rc_core::auth::BrowserLoginStage::ScanningBrowsers);
+        self.auth = AuthPhase::SigningIn;
+        let api = self.api.clone();
+        let inbox = self.inbox.clone();
+        let stage_inbox = self.inbox.clone();
+        let generation = api.session_generation();
+        let task = self.rt.spawn(async move {
+            let result = api
+                .login_from_installed_browsers(move |stage| {
+                    stage_inbox.send(AsyncMessage::BrowserLoginStage(attempt, stage));
+                })
+                .await
+                .map_err(|e| format!("{e:#}"));
+            let expected = if result.is_ok() {
+                generation.wrapping_add(1)
+            } else {
+                generation
+            };
+            if api.session_generation() == expected {
+                inbox.send(AsyncMessage::BrowserPickupResult(
+                    attempt,
+                    expected,
+                    silent_if_missing,
+                    result,
+                ));
+            }
+        });
+        self.login_task = Some(task.abort_handle());
+    }
+
+    /// Обработка поля «Your email address or profile URL» + кнопки Continue:
+    /// если вставлена cookie / oauth_token — входит сразу по токену, иначе запускает
+    /// браузерный вход SoundCloud со встроенным обходом и автоподхватом.
+    pub fn submit_email_or_cookie(&mut self) {
+        let trimmed = self.auth_email_input.trim().to_string();
+        if !trimmed.is_empty()
+            && !trimmed.contains('@')
+            && !trimmed.contains("soundcloud.com")
+            && rc_core::parse_oauth_token_input(&trimmed).is_some()
+        {
+            self.token_input = trimmed;
+            self.auth_email_input.clear();
+            self.submit_manual_token();
+        } else if rc_core::auth::has_supported_login_browser() {
+            self.start_browser_auto_login();
+        } else {
+            self.open_signin_page();
+        }
+    }
+
     /// Открывает изолированный браузер со встроенным DPI-обходом (без VPN) и автоматически
     /// подхватывает cookie `oauth_token` после входа через Google / Facebook / Apple / Email.
     pub fn start_browser_auto_login(&mut self) {
@@ -1797,6 +1913,9 @@ impl DataHub {
         self.session_unauthorized_attempts = 0;
         self.browser_signin_opened = false;
         self.token_input.clear();
+        self.auth_email_input.clear();
+        self.show_cookie_input = false;
+        self.auto_pickup_attempted = true;
         let error = self
             .api
             .logout()

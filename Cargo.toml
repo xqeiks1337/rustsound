@@ -13,7 +13,7 @@ members = [
 ]
 
 [workspace.package]
-version = "1.1.0"
+version = "1.2.0"
 edition = "2024"
 license = "GPL-3.0-only"
 authors = ["Rustsound Contributors"]
@@ -52,7 +52,7 @@ dirs = "7"
 url = "2"
 base64 = "0.22"
 flate2 = "1"
-image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp"] }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "gif"] }
 rusqlite = { version = "0.43", default-features = false, features = ["bundled", "cache"] }
 
 symphonia = { version = "0.6", default-features = false, features = ["mp3", "aac", "isomp4", "ogg", "vorbis", "flac", "wav", "pcm"] }
@@ -98,6 +98,8 @@ windows = { version = "0.61", features = [
     "Win32_System_Com_StructuredStorage",
     "Win32_Storage_FileSystem",
     "Win32_UI_Shell",
+    "Win32_Media_MediaFoundation",
+    "Win32_System_Variant",
 ] }
 
 # Fast dev builds: opt-level = 0, minimal line-table debug info (~4x faster linking, fast cold & incremental builds)

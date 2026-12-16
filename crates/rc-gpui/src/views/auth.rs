@@ -56,6 +56,14 @@ pub fn render_auth_screen(
             loc("Checking saved session…", "Проверяем сохранённую сессию…").to_string()
         } else if let Some(ref st) = app.hub.browser_login_stage {
             match st {
+                rc_core::auth::BrowserLoginStage::ScanningBrowsers => {
+                    loc("Scanning browsers for SoundCloud account…", "Ищем аккаунт SoundCloud в браузерах…")
+                        .to_string()
+                }
+                rc_core::auth::BrowserLoginStage::ImportingFromBrowser(browser) => format!(
+                    "{} ({browser})…",
+                    loc("Signing in from browser", "Подхватываем аккаунт из браузера")
+                ),
                 rc_core::auth::BrowserLoginStage::LaunchingBrowser => {
                     loc("Launching browser with DPI bypass…", "Открываем окно браузера с обходом…")
                         .to_string()

@@ -826,6 +826,67 @@ impl SoundCloudApi {
         .await
     }
 
+    /// Автоматически подхватывает активный аккаунт SoundCloud (`oauth_token`) из установленных
+    /// браузеров Windows (Firefox/Zen/LibreWolf/Waterfox/Floorp, Chrome/Edge/Yandex/Opera/Brave/Vivaldi).
+    pub async fn login_from_installed_browsers<S>(
+        &self,
+        mut on_stage: S,
+    ) -> Result<(UserProfile, String)>
+    where
+        S: FnMut(auth::BrowserLoginStage),
+    {
+        let generation = *self.session_epoch.lock();
+        on_stage(auth::BrowserLoginStage::ScanningBrowsers);
+        let scan = tokio::task::spawn_blocking(auth::scan_browser_soundcloud_cookies)
+            .await
+            .context("Не удалось просканировать профили браузеров")?;
+        anyhow::ensure!(*self.session_epoch.lock() == generation, "Вход отменён");
+
+        let mut last_err: Option<anyhow::Error> = None;
+        for cand in scan.candidates {
+            anyhow::ensure!(*self.session_epoch.lock() == generation, "Вход отменён");
+            on_stage(auth::BrowserLoginStage::ImportingFromBrowser(
+                cand.browser.clone(),
+            ));
+            match tokio::time::timeout(
+                std::time::Duration::from_secs(45),
+                self.login_with_token(&cand.token),
+            )
+            .await
+            {
+                Ok(Ok(profile)) => return Ok((profile, cand.browser)),
+                Ok(Err(err)) => {
+                    last_err = Some(err);
+                }
+                Err(_) => {
+                    last_err = Some(anyhow!(
+                        "Таймаут проверки сессии из {} (45 с). Проверь настройки обхода/прокси.",
+                        cand.browser
+                    ));
+                }
+            }
+        }
+
+        if let Some(err) = last_err {
+            return Err(err);
+        }
+        if !scan.app_bound_browsers.is_empty() {
+            let list = scan.app_bound_browsers.join(", ");
+            anyhow::bail!(
+                "В {list} найдена сессия SoundCloud, но защищена системным шифрованием браузера (v20). Войди через кнопки Continue выше (откроется окно с обходом) или вставь cookie вручную."
+            );
+        }
+        if !scan.locked_browsers.is_empty() {
+            let list = scan.locked_browsers.join(", ");
+            anyhow::bail!(
+                "База cookie {list} заблокирована открытым браузером. Закрой {list} на секунду и нажми «Автоподхват» ещё раз, либо войди через кнопки выше."
+            );
+        }
+        anyhow::bail!(
+            "Активная сессия SoundCloud в браузерах не найдена. Войди через кнопки Continue выше или по cookie."
+        )
+    }
+
     /// Вход по введённому токену с локальной проверкой формата, проверкой на сервере и сохранением в Windows DPAPI.
     pub async fn login_with_token(&self, raw_input: &str) -> Result<UserProfile> {
         // Validate token format locally BEFORE hitting soundcloud.com for client_id.

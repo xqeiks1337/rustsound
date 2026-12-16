@@ -53,16 +53,7 @@ impl StudioDrawerState {
             .flatten()
             .filter_map(Result::ok)
             .map(|file| file.path())
-            .filter(|path| {
-                path.extension()
-                    .and_then(|ext| ext.to_str())
-                    .is_some_and(|ext| {
-                        matches!(
-                            ext.to_ascii_lowercase().as_str(),
-                            "jpg" | "jpeg" | "png" | "webp"
-                        )
-                    })
-            })
+            .filter(|path| crate::live_wallpaper::is_supported_wallpaper_path(path))
             .collect();
         wallpapers.sort();
         self.cached_wallpapers = Some(wallpapers);
@@ -440,13 +431,13 @@ fn draw_glass_tab(
     );
 
     ui.add_space(14.0);
-    ui.label(txt_semi("Фоновое изображение", 12.5, text_s));
+    ui.label(txt_semi("Фон (фото, GIF, видео)", 12.5, text_s));
     ui.add_space(6.0);
     ui.horizontal(|ui| {
         if pill_btn(
             ui,
             "st_pick_wp",
-            "Выбрать обои...",
+            "Выбрать фон...",
             Some(Icon::Folder),
             Vec2::new(150.0, 32.0),
             seg_bg,
@@ -457,11 +448,25 @@ fn draw_glass_tab(
         )
         .clicked()
             && let Some(path) = rfd::FileDialog::new()
+                .add_filter(
+                    "Фон (фото, GIF, видео)",
+                    crate::live_wallpaper::WALLPAPER_ALL_EXTS,
+                )
+                .add_filter(
+                    "Видео и GIF",
+                    crate::live_wallpaper::WALLPAPER_ANIMATED_EXTS,
+                )
                 .add_filter("Изображения", &["png", "jpg", "jpeg", "webp"])
                 .pick_file()
         {
+            let animated = crate::live_wallpaper::is_gif_wallpaper_path(&path)
+                || crate::live_wallpaper::is_video_wallpaper_path(&path);
             s.custom_wallpaper = Some(path.to_string_lossy().into_owned());
-            hub.push_toast("Обои применены к DX12 шейдеру");
+            hub.push_toast(if animated {
+                "Зацикленный фон (видео/GIF) применён"
+            } else {
+                "Обои применены к фону"
+            });
             changed = true;
         }
         if s.custom_wallpaper.is_some()
@@ -483,6 +488,16 @@ fn draw_glass_tab(
             changed = true;
         }
     });
+    if let Some(ref wp) = s.custom_wallpaper
+        && let Some(name) = std::path::Path::new(wp).file_name()
+    {
+        ui.add_space(4.0);
+        ui.label(txt_reg(
+            format!("Файл: {}", name.to_string_lossy()),
+            11.0,
+            text_s,
+        ));
+    }
 
     if st.cached_wallpapers.is_none() {
         st.refresh_wallpapers(&hub.api.storage().paths().themes_dir);

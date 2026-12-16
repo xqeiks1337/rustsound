@@ -65,9 +65,22 @@ impl RustsoundApp {
             ctx.layer_painter(egui::LayerId::background()).rect_filled(body_rect,0.0,Color32::from_rgb(16,18,23));
         }
         if self.glass_layout.background_mode == GlassBackgroundMode::Wallpaper {
-            let wallpaper = s.custom_wallpaper.as_deref().filter(|_| self.hub.prefs.performance_profile != PerformanceProfile::UltraLite).and_then(|path| {
-                self.images.get_or_load(ctx, &format!("file://{path}"))
-            });
+            let allow_wallpaper = self.hub.prefs.performance_profile != PerformanceProfile::UltraLite;
+            let live_paused = gm_active
+                || !self.hub.prefs.animations_enabled
+                || ctx.input(|i| i.viewport().minimized.unwrap_or(false));
+            let wp_path = s.custom_wallpaper.as_deref().filter(|_| allow_wallpaper);
+            let is_live = wp_path.is_some_and(|p| self.live_wallpaper.handles_path(p));
+            let wallpaper = if is_live {
+                self.live_wallpaper
+                    .frame_texture(ctx, wp_path, live_paused)
+                    .cloned()
+            } else {
+                self.live_wallpaper.stop();
+                wp_path
+                    .and_then(|path| self.images.get_or_load(ctx, &format!("file://{path}")))
+                    .cloned()
+            };
             if let Some(texture) = wallpaper {
                 let size = texture.resolution_vec2();
                 if size.x > 1.0
