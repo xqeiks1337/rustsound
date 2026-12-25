@@ -4,7 +4,8 @@ use crate::lastfm::{LastFmConfig, submit_lastfm_scrobble};
 use crate::obs_overlay::{
     ObsControlCommand, ObsNowPlaying, ObsOverlayServer, StreamerOverlayConfig,
 };
-use crate::smtc::{MediaKeyEvent, WindowsSmtc};
+use crate::rt_priority::AudioThreadBoost;
+use crate::smtc::{MediaKeyEvent, MediaUiEvent, WindowsSmtc};
 use crate::streamer::{TrackAudioBuffer, download_track_offline, start_streaming_track};
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use parking_lot::{Mutex, RwLock};
@@ -146,7 +147,13 @@ impl PlaybackStage {
             Self::Idle => "Ожидание",
             Self::WaitingNetwork => "Ожидание сети / потока SoundCloud",
             Self::DecodingAudio => "Декодирование аудио",
-            Self::WaitingAudioDevice => "Ожидание аудиоустройства Windows",
+            Self::WaitingAudioDevice => {
+                if cfg!(target_os = "windows") {
+                    "Ожидание аудиоустройства Windows"
+                } else {
+                    "Ожидание аудиоустройства"
+                }
+            }
             Self::Playing => "Воспроизведение",
             Self::Paused => "Пауза",
             Self::Error => "Ошибка воспроизведения",
@@ -375,6 +382,7 @@ pub struct AudioEngine {
     obs_overlay: Mutex<ObsOverlayServer>,
     smtc: Mutex<WindowsSmtc>,
     smtc_rx: Mutex<Option<mpsc::Receiver<MediaKeyEvent>>>,
+    media_ui_events: Mutex<Vec<MediaUiEvent>>,
     events_lock: Mutex<()>,
     ui_waker: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
     _audio_thread_alive: Arc<AtomicBool>,
@@ -586,6 +594,7 @@ impl AudioEngine {
             obs_overlay: Mutex::new(obs_server),
             smtc: Mutex::new(WindowsSmtc::empty()),
             smtc_rx: Mutex::new(None),
+            media_ui_events: Mutex::new(Vec::new()),
             events_lock: Mutex::new(()),
             ui_waker: Mutex::new(None),
             _audio_thread_alive: alive.clone(),
@@ -665,10 +674,10 @@ impl AudioEngine {
         }
     }
 
-    pub fn set_low_memory_mode(&self, low_mem: bool) {
-        // Three pages keep the active page plus cubic-interpolation look-ahead;
-        // normal mode keeps one additional page preloaded.
-        crate::streamer::set_pcm_chunk_budget(if low_mem { 3 } else { 4 });
+    pub fn set_low_memory_mode(&self, _low_mem: bool) {
+        // Three resident pages (~17.8s stereo audio) keep 1 page behind + active + 1 full look-ahead
+        // page for smooth cubic interpolation while staying well inside the 200 MiB RAM budget.
+        crate::streamer::set_pcm_chunk_budget(3);
     }
 
     pub fn set_loop_a(&self, secs: Option<f64>) {
@@ -961,6 +970,7 @@ impl AudioEngine {
             self.atomics.seeking.store(true, Ordering::Release);
             self.atomics.set_playhead(target_frame as f64);
             drop(shared);
+            self.smtc.lock().emit_seeked(clamped_secs);
             let playing = self.atomics.is_playing.load(Ordering::Relaxed);
             if let Some(tr) = self.current_track() {
                 self.discord.update_track(&tr, playing, clamped_secs);
@@ -984,8 +994,29 @@ impl AudioEngine {
 
     pub fn attach_windows_smtc(&self, hwnd_raw: isize) {
         let (tx, rx) = mpsc::channel();
-        *self.smtc.lock() = WindowsSmtc::attach(hwnd_raw, tx);
+        let controls = WindowsSmtc::attach(hwnd_raw, tx);
+        let (repeat, shuffle) = {
+            let m = self.meta.read();
+            (m.repeat, m.queue_state.shuffle)
+        };
+        controls.set_volume(self.atomics.volume());
+        controls.set_repeat(repeat);
+        controls.set_shuffle(shuffle);
+        #[cfg(target_os = "linux")]
+        if let Some(track) = self.current_track() {
+            controls.update_metadata(&track, self.atomics.is_playing.load(Ordering::Relaxed));
+        }
+        *self.smtc.lock() = controls;
         *self.smtc_rx.lock() = Some(rx);
+    }
+
+    pub fn drain_media_ui_events(&self) -> Vec<MediaUiEvent> {
+        let mut q = self.media_ui_events.lock();
+        if q.is_empty() {
+            Vec::new()
+        } else {
+            std::mem::take(&mut *q)
+        }
     }
 
     pub fn set_discord_enabled(&self, enabled: bool) {
@@ -1030,6 +1061,36 @@ impl AudioEngine {
                 MediaKeyEvent::Next => self.next_track(),
                 MediaKeyEvent::Previous => self.prev_track(),
                 MediaKeyEvent::Stop => self.pause(),
+                MediaKeyEvent::SeekRelativeUs(offset_us) => {
+                    let cur = self.snapshot().position_secs;
+                    self.seek_seconds(cur + (offset_us as f64 / 1_000_000.0));
+                }
+                MediaKeyEvent::SetPositionUs(pos_us) => {
+                    self.seek_seconds(pos_us.max(0) as f64 / 1_000_000.0);
+                }
+                MediaKeyEvent::SetVolume(vol) => self.set_volume(vol),
+                MediaKeyEvent::SetRepeat(mode) => self.set_repeat(mode),
+                MediaKeyEvent::SetShuffle(enabled) => self.set_shuffle(enabled),
+                MediaKeyEvent::Raise => {
+                    let mut q = self.media_ui_events.lock();
+                    if q.len() < 16 {
+                        q.push(MediaUiEvent::Raise);
+                    }
+                    drop(q);
+                    if let Some(waker) = self.ui_waker.lock().clone() {
+                        waker();
+                    }
+                }
+                MediaKeyEvent::Quit => {
+                    let mut q = self.media_ui_events.lock();
+                    if q.len() < 16 {
+                        q.push(MediaUiEvent::Quit);
+                    }
+                    drop(q);
+                    if let Some(waker) = self.ui_waker.lock().clone() {
+                        waker();
+                    }
+                }
             }
         }
 
@@ -1221,6 +1282,22 @@ impl AudioEngine {
                     eq_preset: eq_preset_title,
                     loudness_lufs: self.atomics.track_lufs(),
                 });
+            }
+            #[cfg(target_os = "linux")]
+            {
+                let pos_now = {
+                    let s = self.shared.lock();
+                    let sr = s
+                        .buffer
+                        .as_ref()
+                        .map(|b| b.sample_rate as f64)
+                        .unwrap_or(44100.0);
+                    self.atomics.playhead() / sr
+                };
+                let vol_now = self.atomics.volume();
+                let smtc = self.smtc.lock();
+                smtc.set_position(pos_now);
+                smtc.set_volume(vol_now);
             }
             if m.volume_changed_at
                 .is_some_and(|change| change.elapsed() >= Duration::from_millis(400))
@@ -2231,6 +2308,7 @@ impl AudioEngine {
         if clamped > 0.01 {
             self.atomics.muted.store(false, Ordering::Relaxed);
         }
+        self.smtc.lock().set_volume(clamped);
         self.meta.write().volume_changed_at = Some(Instant::now());
     }
 
@@ -2246,23 +2324,34 @@ impl AudioEngine {
         self.persist_session_now();
     }
 
-    pub fn toggle_shuffle(&self) {
+    pub fn set_shuffle(&self, shuffle: bool) {
         let mut m = self.meta.write();
-        let next = !m.queue_state.shuffle;
-        m.queue_state.set_shuffle(next);
+        m.queue_state.set_shuffle(shuffle);
         drop(m);
+        self.smtc.lock().set_shuffle(shuffle);
+        self.persist_session_now();
+    }
+
+    pub fn toggle_shuffle(&self) {
+        let next = !self.meta.read().queue_state.shuffle;
+        self.set_shuffle(next);
+    }
+
+    pub fn set_repeat(&self, repeat: RepeatMode) {
+        let mut m = self.meta.write();
+        m.repeat = repeat;
+        drop(m);
+        self.smtc.lock().set_repeat(repeat);
         self.persist_session_now();
     }
 
     pub fn cycle_repeat(&self) {
-        let mut m = self.meta.write();
-        m.repeat = match m.repeat {
+        let next = match self.meta.read().repeat {
             RepeatMode::Off => RepeatMode::All,
             RepeatMode::All => RepeatMode::One,
             RepeatMode::One => RepeatMode::Off,
         };
-        drop(m);
-        self.persist_session_now();
+        self.set_repeat(next);
     }
 
     pub fn update_dsp(&self, cfg: DspConfig) {
@@ -2503,6 +2592,9 @@ fn pick_output_device(desired_name: Option<&str>) -> Option<(cpal::Device, bool)
     host.default_output_device().map(|d| (d, false))
 }
 
+/// Audio queued ahead of the device, so short stalls such as page faults stay inaudible.
+pub(crate) const OUTPUT_BUFFER_MS: u32 = 100;
+
 /// Real-time CPAL output supervisor with automatic device hot-swap recovery (Bluetooth / USB DAC switch).
 fn spawn_cpal_output_thread(
     atomics: Arc<AtomicAudioParams>,
@@ -2513,6 +2605,15 @@ fn spawn_cpal_output_thread(
     let _ = std::thread::Builder::new()
         .name("rc-audio-output".to_string())
         .spawn(move || {
+            #[link(name = "winmm")]
+            unsafe extern "system" {
+                fn timeBeginPeriod(uperiod: u32) -> u32;
+                fn timeEndPeriod(uperiod: u32) -> u32;
+            }
+            struct TimerGuard;
+            impl Drop for TimerGuard { fn drop(&mut self) { unsafe { timeEndPeriod(1); } } }
+            unsafe { timeBeginPeriod(1); }
+            let _timer_guard = TimerGuard;
             let mut default_buffer_device: Option<String> = None;
             let mut disconnect_seq: u64 = 0;
             let mut had_active_device = false;
@@ -2573,7 +2674,9 @@ fn spawn_cpal_output_thread(
                 let mut output_gain = 0.0f32;
                 let gain_step = 1.0 / (out_sr as f32 * 0.012).max(1.0);
                 let mut mixed_micros = 0u64;
+                let mut thread_boost = None;
                 let render = move |data: &mut [f32]| {
+                    thread_boost.get_or_insert_with(AudioThreadBoost::for_current_thread);
                     callback_heartbeat.fetch_add(1, Ordering::Relaxed);
                     // Lock-free hot path: try_lock only when updating buffer pointer or DSP config!
                     let stamped = atomics_cb.playhead_frames_bits.load(Ordering::Acquire);
@@ -2828,8 +2931,7 @@ fn spawn_cpal_output_thread(
                 let format = supported.sample_format();
                 let mut cfg: cpal::StreamConfig = supported.into();
                 if fixed_buffer {
-                    // Give WASAPI additional headroom during short desktop scheduling stalls.
-                    cfg.buffer_size = cpal::BufferSize::Fixed(out_sr * 45 / 1000);
+                    cfg.buffer_size = cpal::BufferSize::Fixed(out_sr * OUTPUT_BUFFER_MS / 1000);
                 }
                 let stream_res = match format {
                     cpal::SampleFormat::F32 => {

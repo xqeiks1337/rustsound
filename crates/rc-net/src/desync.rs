@@ -74,6 +74,46 @@ pub fn find_sni_range(buf: &[u8]) -> Option<(usize, usize)> {
     None
 }
 
+/// Locates the exact byte range `(ext_start, ext_end)` of the TLS 1.3 `key_share` (`0x0033`) extension
+/// inside a TLS `ClientHello` record (including its 4-byte extension header).
+pub fn find_key_share_range(buf: &[u8]) -> Option<(usize, usize)> {
+    if buf.len() < 44 || buf[0] != 0x16 || buf[1] != 0x03 || buf[5] != 0x01 {
+        return None;
+    }
+    let mut pos = 5 + 4 + 2 + 32;
+    if pos >= buf.len() {
+        return None;
+    }
+    let session_id_len = buf[pos] as usize;
+    pos += 1 + session_id_len;
+    if pos + 2 > buf.len() {
+        return None;
+    }
+    let cipher_suites_len = u16::from_be_bytes([buf[pos], buf[pos + 1]]) as usize;
+    pos += 2 + cipher_suites_len;
+    if pos + 1 > buf.len() {
+        return None;
+    }
+    let compression_len = buf[pos] as usize;
+    pos += 1 + compression_len;
+    if pos + 2 > buf.len() {
+        return None;
+    }
+    let ext_total_len = u16::from_be_bytes([buf[pos], buf[pos + 1]]) as usize;
+    pos += 2;
+    let ext_end = (pos + ext_total_len).min(buf.len());
+    while pos + 4 <= ext_end {
+        let ext_type = u16::from_be_bytes([buf[pos], buf[pos + 1]]);
+        let ext_len = u16::from_be_bytes([buf[pos + 2], buf[pos + 3]]) as usize;
+        let data_end = (pos + 4 + ext_len).min(ext_end);
+        if ext_type == 0x0033 && data_end > pos + 4 {
+            return Some((pos, data_end));
+        }
+        pos = data_end;
+    }
+    None
+}
+
 /// Locates exact byte offsets inside a TLS `ClientHello` record:
 /// returns `Some((record_split, sni_mid_split))` where `sni_mid_split` lies right inside
 /// the SNI hostname (`0x0000` extension) so DPI cannot read the full domain from a single segment.
@@ -200,6 +240,91 @@ pub(crate) fn build_desync_chunks(
             let recs = split_tls_client_hello_records(buf, &cuts)?;
             Some((recs, Duration::from_millis(5), true))
         }
+        DesyncStrategy::TlsHeaderSplitSni => {
+            // Hybrid RFC-compliant TLS record fragmentation across the SNI hostname
+            // PLUS TCP 1-byte split on the first TLS record header (`0x16` | `0x03 0x01 len`).
+            let mut cuts = vec![1usize];
+            if let Some((host_start, host_end)) = sni_range {
+                let rel_start = host_start.saturating_sub(5).max(2);
+                let rel_end = host_end.saturating_sub(5).max(rel_start + 1);
+                cuts.push(rel_start);
+                let mut pos = rel_start + 2;
+                while pos < rel_end {
+                    cuts.push(pos);
+                    pos += 2;
+                }
+                cuts.push(rel_end);
+            } else {
+                cuts.push(6);
+                cuts.push(sni_rel);
+            }
+            let recs = split_tls_client_hello_records(buf, &cuts)?;
+            let mut chunks = Vec::with_capacity(recs.len() + 2);
+            for (idx, rec) in recs.into_iter().enumerate() {
+                if idx == 0 && rec.len() > 5 {
+                    chunks.push(rec[..1].to_vec());
+                    chunks.push(rec[1..5].to_vec());
+                    chunks.push(rec[5..].to_vec());
+                } else {
+                    chunks.push(rec);
+                }
+            }
+            Some((chunks, Duration::from_millis(4), true))
+        }
+        DesyncStrategy::TlsSni1ByteRecord => {
+            // Cut every single byte of the SNI hostname into its own valid TLS Handshake record
+            // so neither a TLS record nor a TCP segment contains even a 2-byte piece of the domain.
+            let mut cuts = vec![1usize];
+            if let Some((host_start, host_end)) = sni_range {
+                let rel_start = host_start.saturating_sub(5).max(2);
+                let rel_end = host_end.saturating_sub(5).max(rel_start + 1);
+                for pos in rel_start..=rel_end {
+                    cuts.push(pos);
+                }
+            } else {
+                cuts.push(6);
+                cuts.push(sni_rel.saturating_sub(1).max(2));
+                cuts.push(sni_rel);
+                cuts.push(sni_rel + 1);
+            }
+            let recs = split_tls_client_hello_records(buf, &cuts)?;
+            Some((recs, Duration::from_millis(2), true))
+        }
+        DesyncStrategy::TlsKeyShareSplit => {
+            // Hybrid split across TLS header (`0x16`), SNI boundaries, and TLS 1.3 `key_share` (`0x0033`)
+            // to disrupt DPI state machines that inspect both SNI and the tail of ClientHello.
+            let mut cuts = vec![1usize];
+            if let Some((host_start, host_end)) = sni_range {
+                let rel_start = host_start.saturating_sub(5).max(2);
+                let rel_end = host_end.saturating_sub(5).max(rel_start + 1);
+                let rel_mid = rel_start + (rel_end - rel_start) / 2;
+                cuts.push(rel_start);
+                cuts.push(rel_mid);
+                cuts.push(rel_end);
+            } else {
+                cuts.push(6);
+                cuts.push(sni_rel);
+            }
+            if let Some((ks_start, ks_end)) = find_key_share_range(buf) {
+                let rel_ks_start = ks_start.saturating_sub(5).max(2);
+                let rel_ks_end = ks_end.saturating_sub(5).max(rel_ks_start + 1);
+                let rel_ks_mid = rel_ks_start + (rel_ks_end - rel_ks_start) / 2;
+                cuts.push(rel_ks_start);
+                cuts.push(rel_ks_mid);
+            }
+            let recs = split_tls_client_hello_records(buf, &cuts)?;
+            let mut chunks = Vec::with_capacity(recs.len() + 2);
+            for (idx, rec) in recs.into_iter().enumerate() {
+                if idx == 0 && rec.len() > 5 {
+                    chunks.push(rec[..1].to_vec());
+                    chunks.push(rec[1..5].to_vec());
+                    chunks.push(rec[5..].to_vec());
+                } else {
+                    chunks.push(rec);
+                }
+            }
+            Some((chunks, Duration::from_millis(4), true))
+        }
         DesyncStrategy::SplitSni => {
             let c1 = 2usize.min(buf.len() - 1);
             let c2 = sni_mid.clamp(c1 + 1, buf.len() - 1);
@@ -299,11 +424,16 @@ enum SplitState {
 pub struct DesyncTcpStream {
     inner: TcpStream,
     strategy: DesyncStrategy,
+    delay_scale: u32,
     state: SplitState,
 }
 
 impl DesyncTcpStream {
     pub fn new(stream: TcpStream, strategy: DesyncStrategy) -> Self {
+        Self::new_with_delay_scale(stream, strategy, 1)
+    }
+
+    pub fn new_with_delay_scale(stream: TcpStream, strategy: DesyncStrategy, delay_scale: u32) -> Self {
         let _ = stream.set_nodelay(true);
         let state = match strategy {
             DesyncStrategy::Disabled => SplitState::Passthrough,
@@ -312,6 +442,7 @@ impl DesyncTcpStream {
         Self {
             inner: stream,
             strategy,
+            delay_scale: delay_scale.clamp(1, 4),
             state,
         }
     }
@@ -426,11 +557,12 @@ impl AsyncWrite for DesyncTcpStream {
             SplitState::PendingFirstWrite => {
                 if let Some((chunks, delay, jitter)) = build_desync_chunks(buf, self.strategy) {
                     let accepted = buf.len();
+                    let scaled_delay = delay.saturating_mul(self.delay_scale);
                     self.state = SplitState::DrainingChunks {
                         chunks,
                         chunk_idx: 0,
                         offset: 0,
-                        delay,
+                        delay: scaled_delay,
                         jitter,
                         sleep: None,
                     };
@@ -693,6 +825,194 @@ mod tests {
 
         let client_tcp = TcpStream::connect(addr).await.unwrap();
         let mut desync = DesyncTcpStream::new(client_tcp, DesyncStrategy::TlsSniMultiRecord);
+        desync.write_all(&hello).await.unwrap();
+        desync.flush().await.unwrap();
+        desync.shutdown().await.unwrap();
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn tls_header_split_sni_splits_header_and_reassembles_valid_tls() {
+        let domain = "api-v2.soundcloud.com";
+        let hello = build_fake_client_hello(domain);
+        let (chunks, _, jitter) =
+            build_desync_chunks(&hello, DesyncStrategy::TlsHeaderSplitSni).unwrap();
+        assert!(jitter);
+        assert_eq!(chunks[0], vec![0x16]);
+        assert_eq!(chunks[1].len(), 4);
+        assert!(chunks.len() >= 10);
+        for rec in &chunks {
+            assert!(
+                !rec.windows(b"soundcloud".len()).any(|w| w == b"soundcloud"),
+                "TlsHeaderSplitSni leaked 'soundcloud' in a single chunk"
+            );
+        }
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let expected_handshake = hello[5..].to_vec();
+        let server = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut raw = Vec::new();
+            sock.read_to_end(&mut raw).await.unwrap();
+            let mut pos = 0;
+            let mut hs = Vec::new();
+            let mut count = 0;
+            while pos + 5 <= raw.len() {
+                assert_eq!(raw[pos], 0x16);
+                let l = u16::from_be_bytes([raw[pos + 3], raw[pos + 4]]) as usize;
+                hs.extend_from_slice(&raw[pos + 5..pos + 5 + l]);
+                pos += 5 + l;
+                count += 1;
+            }
+            assert!(count >= 6);
+            assert_eq!(hs, expected_handshake);
+        });
+
+        let client_tcp = TcpStream::connect(addr).await.unwrap();
+        let mut desync = DesyncTcpStream::new(client_tcp, DesyncStrategy::TlsHeaderSplitSni);
+        desync.write_all(&hello).await.unwrap();
+        desync.flush().await.unwrap();
+        desync.shutdown().await.unwrap();
+        server.await.unwrap();
+    }
+
+    fn build_fake_client_hello_with_key_share(hostname: &str) -> Vec<u8> {
+        let host_bytes = hostname.as_bytes();
+        let sni_entry_len = 1 + 2 + host_bytes.len();
+        let sni_ext_data_len = 2 + sni_entry_len;
+        let ks_pub = [0x42u8; 32];
+        let ks_entry_len = 2 + 2 + ks_pub.len();
+        let ks_ext_data_len = 2 + ks_entry_len;
+        let extensions_len = (4 + sni_ext_data_len) + (4 + ks_ext_data_len);
+
+        let mut body = Vec::new();
+        body.extend_from_slice(&[0x03, 0x03]);
+        body.extend_from_slice(&[0xAA; 32]);
+        body.push(0);
+        body.extend_from_slice(&[0x00, 0x02, 0x13, 0x01]);
+        body.extend_from_slice(&[0x01, 0x00]);
+        body.extend_from_slice(&(extensions_len as u16).to_be_bytes());
+        body.extend_from_slice(&[0x00, 0x00]);
+        body.extend_from_slice(&(sni_ext_data_len as u16).to_be_bytes());
+        body.extend_from_slice(&(sni_entry_len as u16).to_be_bytes());
+        body.push(0x00);
+        body.extend_from_slice(&(host_bytes.len() as u16).to_be_bytes());
+        body.extend_from_slice(host_bytes);
+        body.extend_from_slice(&[0x00, 0x33]); // key_share
+        body.extend_from_slice(&(ks_ext_data_len as u16).to_be_bytes());
+        body.extend_from_slice(&(ks_entry_len as u16).to_be_bytes());
+        body.extend_from_slice(&[0x00, 0x1d]); // x25519
+        body.extend_from_slice(&(ks_pub.len() as u16).to_be_bytes());
+        body.extend_from_slice(&ks_pub);
+
+        let hs_len = body.len();
+        let mut hs = vec![
+            0x01,
+            ((hs_len >> 16) & 0xFF) as u8,
+            ((hs_len >> 8) & 0xFF) as u8,
+            (hs_len & 0xFF) as u8,
+        ];
+        hs.extend_from_slice(&body);
+        let mut record = vec![0x16, 0x03, 0x01];
+        record.extend_from_slice(&(hs.len() as u16).to_be_bytes());
+        record.extend_from_slice(&hs);
+        record
+    }
+
+    #[tokio::test]
+    async fn tls_sni_1byte_record_never_holds_two_domain_bytes_in_one_record() {
+        let domain = "soundcloud.com";
+        let hello = build_fake_client_hello(domain);
+        let (chunks, _, jitter) =
+            build_desync_chunks(&hello, DesyncStrategy::TlsSni1ByteRecord).unwrap();
+        assert!(jitter);
+        assert!(chunks.len() > domain.len());
+        let mut reassembled = Vec::new();
+        for rec in &chunks {
+            assert_eq!(rec[0], 0x16);
+            let len = u16::from_be_bytes([rec[3], rec[4]]) as usize;
+            assert_eq!(len, rec.len() - 5);
+            reassembled.extend_from_slice(&rec[5..]);
+            assert!(
+                !rec.windows(2).any(|w| w == b"so" || w == b"ou" || w == b"nd" || w == b"co"),
+                "TlsSni1ByteRecord leaked 2-byte SNI slice inside record of len {len}"
+            );
+        }
+        assert_eq!(reassembled, &hello[5..]);
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let expected_hs = hello[5..].to_vec();
+        let server = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut raw = Vec::new();
+            sock.read_to_end(&mut raw).await.unwrap();
+            let mut pos = 0;
+            let mut hs = Vec::new();
+            while pos + 5 <= raw.len() {
+                assert_eq!(raw[pos], 0x16);
+                let l = u16::from_be_bytes([raw[pos + 3], raw[pos + 4]]) as usize;
+                hs.extend_from_slice(&raw[pos + 5..pos + 5 + l]);
+                pos += 5 + l;
+            }
+            assert_eq!(hs, expected_hs);
+        });
+        let client_tcp = TcpStream::connect(addr).await.unwrap();
+        let mut desync = DesyncTcpStream::new(client_tcp, DesyncStrategy::TlsSni1ByteRecord);
+        desync.write_all(&hello).await.unwrap();
+        desync.flush().await.unwrap();
+        desync.shutdown().await.unwrap();
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn tls_key_share_split_splits_header_sni_and_key_share_and_reassembles() {
+        let domain = "api-v2.soundcloud.com";
+        let hello = build_fake_client_hello_with_key_share(domain);
+        let ks_range = find_key_share_range(&hello).expect("key_share extension must be located");
+        assert!(ks_range.1 <= hello.len() && ks_range.1 > ks_range.0);
+
+        let (chunks, _, jitter) =
+            build_desync_chunks(&hello, DesyncStrategy::TlsKeyShareSplit).unwrap();
+        assert!(jitter);
+        assert_eq!(chunks[0], vec![0x16]);
+        assert_eq!(chunks[1].len(), 4);
+        assert!(chunks.len() >= 8);
+        for chunk in &chunks {
+            assert!(
+                !chunk.windows(domain.len()).any(|w| w == domain.as_bytes()),
+                "TlsKeyShareSplit leaked full SNI domain"
+            );
+            assert!(
+                !chunk.windows(32).any(|w| w == [0x42u8; 32]),
+                "TlsKeyShareSplit leaked entire key_share payload intact"
+            );
+        }
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let expected_hs = hello[5..].to_vec();
+        let server = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut raw = Vec::new();
+            sock.read_to_end(&mut raw).await.unwrap();
+            let mut pos = 0;
+            let mut hs = Vec::new();
+            let mut count = 0;
+            while pos + 5 <= raw.len() {
+                assert_eq!(raw[pos], 0x16);
+                let l = u16::from_be_bytes([raw[pos + 3], raw[pos + 4]]) as usize;
+                hs.extend_from_slice(&raw[pos + 5..pos + 5 + l]);
+                pos += 5 + l;
+                count += 1;
+            }
+            assert!(count >= 6);
+            assert_eq!(hs, expected_hs);
+        });
+        let client_tcp = TcpStream::connect(addr).await.unwrap();
+        let mut desync =
+            DesyncTcpStream::new_with_delay_scale(client_tcp, DesyncStrategy::TlsKeyShareSplit, 1);
         desync.write_all(&hello).await.unwrap();
         desync.flush().await.unwrap();
         desync.shutdown().await.unwrap();

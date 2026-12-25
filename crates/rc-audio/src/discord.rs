@@ -1,12 +1,16 @@
 use parking_lot::{Condvar, Mutex};
 use rc_core::Track;
 use serde_json::{Value, json};
-use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Write};
-use std::os::windows::io::AsRawHandle;
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
-use windows_sys::Win32::System::Pipes::PeekNamedPipe;
+
+#[cfg(target_os = "windows")]
+struct IpcPipe(std::fs::File);
+#[cfg(target_os = "linux")]
+struct IpcPipe(std::os::unix::net::UnixStream);
+#[cfg(not(any(target_os = "windows", target_os = "linux")))]
+struct IpcPipe;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum DiscordStatus {
@@ -180,7 +184,7 @@ impl Drop for DiscordRpc {
 }
 
 fn worker(shared: Arc<(Mutex<State>, Condvar)>) {
-    let mut pipe: Option<File> = None;
+    let mut pipe: Option<IpcPipe> = None;
     let mut sent_revision = 0;
     loop {
         let (enabled, activity, revision, stop) = {
@@ -239,13 +243,16 @@ fn worker(shared: Arc<(Mutex<State>, Condvar)>) {
     }
 }
 
-fn connect(id: &str) -> io::Result<File> {
+#[cfg(target_os = "windows")]
+fn connect(id: &str) -> io::Result<IpcPipe> {
+    use std::fs::OpenOptions;
     for i in 0..10 {
         let path = format!(r"\\.\pipe\discord-ipc-{i}");
-        if let Ok(mut file) = OpenOptions::new().read(true).write(true).open(path) {
-            write_frame(&mut file, 0, &json!({"v": 1, "client_id": id}).to_string())?;
-            wait_for_reply(&mut file, |value| value["evt"] == "READY")?;
-            return Ok(file);
+        if let Ok(file) = OpenOptions::new().read(true).write(true).open(path) {
+            let mut pipe = IpcPipe(file);
+            write_frame(&mut pipe, 0, &json!({"v": 1, "client_id": id}).to_string())?;
+            wait_for_reply(&mut pipe, |value| value["evt"] == "READY")?;
+            return Ok(pipe);
         }
     }
     Err(io::Error::new(
@@ -254,7 +261,92 @@ fn connect(id: &str) -> io::Result<File> {
     ))
 }
 
-fn send_activity(pipe: &mut File, activity: Option<Value>, revision: u64) -> io::Result<()> {
+#[cfg(target_os = "linux")]
+fn connect(id: &str) -> io::Result<IpcPipe> {
+    use std::os::unix::net::UnixStream;
+    let mut dirs = Vec::new();
+    for key in ["XDG_RUNTIME_DIR", "TMPDIR", "TMP", "TEMP"] {
+        if let Some(val) = std::env::var_os(key) {
+            let base = std::path::PathBuf::from(val);
+            if key == "XDG_RUNTIME_DIR" {
+                dirs.push(base.join("app/com.discordapp.Discord"));
+                dirs.push(base.join("app/dev.vencord.Vesktop"));
+                dirs.push(base.join("snap.discord"));
+                dirs.push(base.join(".flatpak/dev.vencord.Vesktop/xdg-run"));
+            }
+            dirs.push(base);
+        }
+    }
+    dirs.push(std::path::PathBuf::from("/tmp"));
+
+    for dir in dirs {
+        for i in 0..10 {
+            let path = dir.join(format!("discord-ipc-{i}"));
+            if path.exists()
+                && let Ok(stream) = UnixStream::connect(&path)
+            {
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
+                let mut pipe = IpcPipe(stream);
+                write_frame(&mut pipe, 0, &json!({"v": 1, "client_id": id}).to_string())?;
+                wait_for_reply(&mut pipe, |value| value["evt"] == "READY")?;
+                return Ok(pipe);
+            }
+        }
+    }
+    Err(io::Error::new(
+        io::ErrorKind::NotFound,
+        "Discord IPC socket not present",
+    ))
+}
+
+#[cfg(not(any(target_os = "windows", target_os = "linux")))]
+fn connect(_id: &str) -> io::Result<IpcPipe> {
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "Discord IPC unsupported",
+    ))
+}
+
+impl Read for IpcPipe {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        #[cfg(any(target_os = "windows", target_os = "linux"))]
+        {
+            self.0.read(buf)
+        }
+        #[cfg(not(any(target_os = "windows", target_os = "linux")))]
+        {
+            let _ = buf;
+            Err(io::Error::new(io::ErrorKind::Unsupported, "unsupported"))
+        }
+    }
+}
+
+impl Write for IpcPipe {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        #[cfg(any(target_os = "windows", target_os = "linux"))]
+        {
+            self.0.write(buf)
+        }
+        #[cfg(not(any(target_os = "windows", target_os = "linux")))]
+        {
+            let _ = buf;
+            Err(io::Error::new(io::ErrorKind::Unsupported, "unsupported"))
+        }
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        #[cfg(any(target_os = "windows", target_os = "linux"))]
+        {
+            self.0.flush()
+        }
+        #[cfg(not(any(target_os = "windows", target_os = "linux")))]
+        {
+            Ok(())
+        }
+    }
+}
+
+fn send_activity(pipe: &mut IpcPipe, activity: Option<Value>, revision: u64) -> io::Result<()> {
     let nonce = format!("rustsound-{revision}");
     let payload = json!({
         "cmd": "SET_ACTIVITY",
@@ -267,7 +359,7 @@ fn send_activity(pipe: &mut File, activity: Option<Value>, revision: u64) -> io:
     })
 }
 
-fn wait_for_reply(file: &mut File, expected: impl Fn(&Value) -> bool) -> io::Result<()> {
+fn wait_for_reply(file: &mut IpcPipe, expected: impl Fn(&Value) -> bool) -> io::Result<()> {
     let deadline = Instant::now() + Duration::from_secs(2);
     loop {
         wait_for_bytes(file, 8, deadline)?;
@@ -307,12 +399,15 @@ fn wait_for_reply(file: &mut File, expected: impl Fn(&Value) -> bool) -> io::Res
     }
 }
 
-fn wait_for_bytes(file: &File, count: u32, deadline: Instant) -> io::Result<()> {
+#[cfg(target_os = "windows")]
+fn wait_for_bytes(file: &IpcPipe, count: u32, deadline: Instant) -> io::Result<()> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::System::Pipes::PeekNamedPipe;
     while Instant::now() < deadline {
         let mut available = 0;
         if unsafe {
             PeekNamedPipe(
-                file.as_raw_handle(),
+                file.0.as_raw_handle(),
                 std::ptr::null_mut(),
                 0,
                 std::ptr::null_mut(),
@@ -334,7 +429,58 @@ fn wait_for_bytes(file: &File, count: u32, deadline: Instant) -> io::Result<()> 
     ))
 }
 
-fn write_frame(file: &mut File, opcode: u32, payload: &str) -> io::Result<()> {
+#[cfg(target_os = "linux")]
+fn wait_for_bytes(file: &IpcPipe, _count: u32, deadline: Instant) -> io::Result<()> {
+    use std::os::unix::io::AsRawFd;
+    loop {
+        let now = Instant::now();
+        if now >= deadline {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "Discord IPC reply timed out",
+            ));
+        }
+        let timeout_ms = deadline
+            .duration_since(now)
+            .as_millis()
+            .min(i32::MAX as u128) as i32;
+        let mut pfd = libc::pollfd {
+            fd: file.0.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        let rc = unsafe { libc::poll(&mut pfd, 1, timeout_ms) };
+        if rc < 0 {
+            let err = io::Error::last_os_error();
+            if err.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(err);
+        }
+        if rc == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "Discord IPC reply timed out",
+            ));
+        }
+        if (pfd.revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL)) != 0
+            && (pfd.revents & libc::POLLIN) == 0
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::ConnectionReset,
+                "Discord IPC socket closed",
+            ));
+        }
+        return Ok(());
+    }
+}
+
+#[cfg(not(any(target_os = "windows", target_os = "linux")))]
+fn wait_for_bytes(_file: &IpcPipe, _count: u32, _deadline: Instant) -> io::Result<()> {
+    Err(io::Error::new(io::ErrorKind::Unsupported, "unsupported"))
+}
+
+fn write_frame(file: &mut IpcPipe, opcode: u32, payload: &str) -> io::Result<()> {
     let mut frame = Vec::with_capacity(8 + payload.len());
     frame.extend_from_slice(&opcode.to_le_bytes());
     frame.extend_from_slice(&(payload.len() as u32).to_le_bytes());

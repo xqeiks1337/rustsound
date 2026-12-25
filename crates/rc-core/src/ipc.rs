@@ -26,9 +26,101 @@ pub fn is_soundcloud_url(input: &str) -> bool {
 
 fn inbox_path() -> Result<PathBuf> {
     Ok(dirs::data_local_dir()
-        .context("Папка локальных данных Windows недоступна")?
+        .context("Папка локальных данных пользователя недоступна")?
         .join("Rustsound")
         .join("link-inbox"))
+}
+
+/// Returns the per-user private runtime directory on Linux (`$XDG_RUNTIME_DIR/rustsound`
+/// or `/tmp/rustsound-<uid>`), enforcing mode `0700` and owner check.
+#[cfg(target_os = "linux")]
+pub fn linux_runtime_dir() -> Result<PathBuf> {
+    use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
+
+    let uid = unsafe { libc::geteuid() };
+    let dir = match std::env::var_os("XDG_RUNTIME_DIR")
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+    {
+        Some(base) => base.join("rustsound"),
+        None => PathBuf::from(format!("/tmp/rustsound-rt-{uid}")),
+    };
+    if !dir.exists() {
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(&dir)?;
+    }
+    let meta = std::fs::symlink_metadata(&dir)?;
+    ensure!(
+        meta.is_dir() && !meta.file_type().is_symlink(),
+        "Небезопасный каталог runtime IPC"
+    );
+    ensure!(meta.uid() == uid, "Чужой владелец каталога runtime IPC");
+    if meta.permissions().mode() & 0o077 != 0 {
+        let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
+    }
+    Ok(dir)
+}
+
+#[cfg(target_os = "linux")]
+pub fn linux_ipc_socket_path() -> Result<PathBuf> {
+    Ok(linux_runtime_dir()?.join("ipc.sock"))
+}
+
+#[cfg(target_os = "linux")]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum IpcCommand {
+    Focus,
+    OpenUrl(String),
+}
+
+/// Sends a `FOCUS` or `URL <soundcloud-url>` command to an already-running Linux instance.
+#[cfg(target_os = "linux")]
+pub fn send_linux_ipc_command(cmd: &IpcCommand) -> Result<()> {
+    use std::os::unix::net::UnixStream;
+    let sock_path = linux_ipc_socket_path()?;
+    let mut stream = UnixStream::connect(&sock_path)?;
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
+    let line = match cmd {
+        IpcCommand::Focus => "FOCUS\n".to_string(),
+        IpcCommand::OpenUrl(url) => {
+            ensure!(is_soundcloud_url(url), "Некорректная ссылка SoundCloud");
+            format!("URL {url}\n")
+        }
+    };
+    stream.write_all(line.as_bytes())?;
+    stream.flush()?;
+    Ok(())
+}
+
+/// Binds the Linux Unix Domain Socket listener with mode `0600` (clears stale sockets only
+/// after the caller already holds the single-instance flock).
+#[cfg(target_os = "linux")]
+pub fn bind_linux_ipc_listener() -> Result<std::os::unix::net::UnixListener> {
+    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::net::UnixListener;
+    let sock_path = linux_ipc_socket_path()?;
+    if sock_path.exists() {
+        let _ = std::fs::remove_file(&sock_path);
+    }
+    let listener = UnixListener::bind(&sock_path)?;
+    let _ = std::fs::set_permissions(&sock_path, std::fs::Permissions::from_mode(0o600));
+    Ok(listener)
+}
+
+#[cfg(target_os = "linux")]
+pub fn parse_linux_ipc_line(line: &str) -> Option<IpcCommand> {
+    let trimmed = line.trim();
+    if trimmed == "FOCUS" {
+        return Some(IpcCommand::Focus);
+    }
+    if let Some(url) = trimmed.strip_prefix("URL ")
+        && is_soundcloud_url(url)
+    {
+        return Some(IpcCommand::OpenUrl(url.to_string()));
+    }
+    None
 }
 
 pub fn queue_soundcloud_url(url: &str) -> Result<()> {
@@ -184,5 +276,19 @@ mod tests {
         #[cfg(windows)]
         drop(_lock_guard);
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_ipc_parser_accepts_focus_and_strict_soundcloud_urls() {
+        assert_eq!(parse_linux_ipc_line("FOCUS\n"), Some(IpcCommand::Focus));
+        assert_eq!(
+            parse_linux_ipc_line("URL https://soundcloud.com/artist/track\n"),
+            Some(IpcCommand::OpenUrl(
+                "https://soundcloud.com/artist/track".to_string()
+            ))
+        );
+        assert!(parse_linux_ipc_line("URL https://evil.example/track\n").is_none());
+        assert!(parse_linux_ipc_line("EXEC rm -rf /\n").is_none());
     }
 }

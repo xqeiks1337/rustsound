@@ -4,7 +4,12 @@ impl RustsoundApp {
     /// =========================================================================
     /// РЕЖИМ 1 (ПО УМОЛЧАНИЮ): SOUNDCLOUD CLASSIC — 1-в-1 к живому `soundcloud.com`!
     /// =========================================================================
-    pub(super) fn render_classic_mode(&mut self, root_ui: &mut Ui, ctx: &Context, snap: &PlaybackSnapshot) {
+    pub(super) fn render_classic_mode(
+        &mut self,
+        root_ui: &mut Ui,
+        ctx: &Context,
+        snap: &PlaybackSnapshot,
+    ) {
         let is_light = self.theme.classic_variant == ClassicVariant::Light;
         let (
             page_bg,
@@ -38,6 +43,13 @@ impl RustsoundApp {
 
         let is_max = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
         let telem = self.hub.api.net().telemetry_snapshot();
+
+        // Ensure opaque main-window fill even when clear_color is transparent for secondary viewports.
+        ctx.layer_painter(egui::LayerId::background()).rect_filled(
+            ctx.content_rect(),
+            0.0,
+            page_bg,
+        );
 
         // 1. ЕДИНАЯ 46px ВЕРХНЯЯ ШАПКА `#121212` (1-в-1 к сайту + интегрированное перетаскивание и кнопки окна!)
         Panel::top("sc_unified_header")
@@ -166,10 +178,15 @@ impl RustsoundApp {
                             _ => (target_l, target_w),
                         };
                         let settled = (cl - target_l).abs() < 0.35 && (cw - target_w).abs() < 0.35;
-                        let (fl, fw) = if settled { (target_l, target_w) } else { (cl, cw) };
+                        let (fl, fw) = if settled {
+                            (target_l, target_w)
+                        } else {
+                            (cl, cw)
+                        };
                         ui.ctx().data_mut(|d| d.insert_temp(anim_id, (fl, fw)));
                         if !settled {
-                            ui.ctx().request_repaint_after(std::time::Duration::from_millis(16));
+                            ui.ctx()
+                                .request_repaint_after(std::time::Duration::from_millis(16));
                         }
                         ui.painter().rect_filled(
                             Rect::from_min_size(
@@ -308,9 +325,10 @@ impl RustsoundApp {
                 }
             });
 
-        // 2. ТОНКАЯ 48px НИЖНЯЯ ПОЛОСА ПЛЕЕРА `#303030` (1-в-1 к сайту soundcloud.com!)
-        if !self.linked_player_visible {
-            Panel::bottom("sc_sticky_player")
+        // 2. ТОНКАЯ 48px НИЖНЯЯ ПОЛОСА ПЛЕЕРА `#303030` (скрывается, когда активно отдельное окно-капсула)
+        if !self.linked_capsule_active {
+            let mut pop_out_capsule = false;
+            let bar_resp = Panel::bottom("sc_sticky_player")
                 .exact_size(54.0)
                 .resizable(false)
                 .show_separator_line(false)
@@ -333,8 +351,31 @@ impl RustsoundApp {
                         surface_hover,
                         text_primary,
                     );
-                });
-
+                })
+                .response;
+            bar_resp.container_context_menu(|ui| {
+                if ui
+                    .button(loc(
+                        "Pop out to separate capsule window",
+                        "Вынести в отдельное окно-капсулу",
+                    ))
+                    .clicked()
+                {
+                    pop_out_capsule = true;
+                    ui.close();
+                }
+            });
+            if pop_out_capsule {
+                self.glass_layout.linked_capsule.enabled = true;
+                let p = self.glass_layout.panel_mut(PanelKind::Player);
+                p.detached = false;
+                p.dynamic_island = false;
+                let _ = self
+                    .hub
+                    .api
+                    .storage()
+                    .set_json("glass_layout_v1", &self.glass_layout);
+            }
         }
 
         // 3. ОСНОВНАЯ ЦЕНТРИРОВАННАЯ ОБЛАСТЬ (с настоящим воздухом и правым прозрачным сайдбаром!)
@@ -468,9 +509,18 @@ impl RustsoundApp {
                         } else {
                             let show_sidebar = inner_w > 860.0 && !snap.queue.is_empty();
                             let width_id = Id::unique("classic_queue_width");
-                            let queue_width = ui.ctx().data_mut(|d| *d.get_temp_mut_or_insert_with(width_id, || {
-                                self.hub.api.storage().get_json::<f32>("classic_queue_width").unwrap_or(inner_w * 0.23)
-                            })).clamp(200.0, (inner_w * 0.4).min(460.0));
+                            let queue_width = ui
+                                .ctx()
+                                .data_mut(|d| {
+                                    *d.get_temp_mut_or_insert_with(width_id, || {
+                                        self.hub
+                                            .api
+                                            .storage()
+                                            .get_json::<f32>("classic_queue_width")
+                                            .unwrap_or(inner_w * 0.23)
+                                    })
+                                })
+                                .clamp(200.0, (inner_w * 0.4).min(460.0));
                             let main_w = if show_sidebar {
                                 inner_w - queue_width - 20.0
                             } else {
@@ -593,14 +643,31 @@ impl RustsoundApp {
                             );
 
                             if show_sidebar {
-                                let (handle, drag) = ui.allocate_exact_size(Vec2::new(20.0, avail_h), Sense::drag());
+                                let (handle, drag) =
+                                    ui.allocate_exact_size(Vec2::new(20.0, avail_h), Sense::drag());
                                 let drag = drag.on_hover_cursor(egui::CursorIcon::ResizeHorizontal);
-                                let grip = Rect::from_center_size(handle.center(), Vec2::new(3.0, 44.0));
-                                ui.painter().rect_filled(grip, 2.0, if drag.hovered() || drag.dragged() { SC_ORANGE } else { card_stroke });
+                                let grip =
+                                    Rect::from_center_size(handle.center(), Vec2::new(3.0, 44.0));
+                                ui.painter().rect_filled(
+                                    grip,
+                                    2.0,
+                                    if drag.hovered() || drag.dragged() {
+                                        SC_ORANGE
+                                    } else {
+                                        card_stroke
+                                    },
+                                );
                                 if drag.dragged() || drag.drag_stopped() {
-                                    let w = (queue_width - drag.drag_delta().x).clamp(200.0, (inner_w*0.4).min(460.0));
-                                    ui.ctx().data_mut(|d| d.insert_temp(width_id,w));
-                                    if drag.drag_stopped() { let _ = self.hub.api.storage().set_json("classic_queue_width",&w); }
+                                    let w = (queue_width - drag.drag_delta().x)
+                                        .clamp(200.0, (inner_w * 0.4).min(460.0));
+                                    ui.ctx().data_mut(|d| d.insert_temp(width_id, w));
+                                    if drag.drag_stopped() {
+                                        let _ = self
+                                            .hub
+                                            .api
+                                            .storage()
+                                            .set_json("classic_queue_width", &w);
+                                    }
                                 }
                                 ui.allocate_ui_with_layout(
                                     Vec2::new(queue_width, avail_h),
@@ -621,5 +688,4 @@ impl RustsoundApp {
                 );
             });
     }
-
 }

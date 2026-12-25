@@ -1,4 +1,4 @@
-use crate::api::SoundCloudApi;
+use crate::sc_api::SoundCloudApi;
 use crate::models::Track;
 use crate::portable_lists::{ImportedTrackStub, split_artist_title};
 use anyhow::{Result, anyhow, bail};

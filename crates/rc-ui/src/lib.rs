@@ -9,6 +9,8 @@ pub mod images;
 pub mod kit;
 pub mod layout;
 pub mod live_wallpaper;
+mod lyric_editor;
+pub mod platform;
 pub mod state;
 pub mod theme;
 pub mod views;

@@ -381,7 +381,7 @@ pub fn compute_frame_pacing(input: FrameScheduleInput) -> FramePacing {
         if input.widgets_active && input.playing_audio {
             return FramePacing::AfterMs(50);
         }
-        return FramePacing::AfterMs(if input.playing_audio { 1000 } else { 2000 });
+        return FramePacing::AfterMs(if input.playing_audio { 200 } else { 2000 });
     }
 
     if input.has_pending_work {
@@ -402,7 +402,7 @@ pub fn compute_frame_pacing(input: FrameScheduleInput) -> FramePacing {
         }
     };
 
-    if input.animations_active || (input.focused && (input.recent_interaction || input.visualizer_visible)) {
+    if input.animations_active || (input.focused && input.recent_interaction) {
         if input.fps_limit.is_none() && !input.battery_or_game_mode && !input.ultra_lite && !input.lite {
             return FramePacing::Immediate;
         }
@@ -410,21 +410,28 @@ pub fn compute_frame_pacing(input: FrameScheduleInput) -> FramePacing {
         return FramePacing::AfterMs(frame_ms);
     }
 
+    if input.focused && input.visualizer_visible {
+        // Passive audio visualizers run smoothly at <= 30 FPS without spinning 144-240 Hz monitors.
+        let hz = target_hz.min(if input.ultra_lite { 20 } else { 30 });
+        let ms = (1000.0 / hz as f32).round().max(16.0) as u64;
+        return FramePacing::AfterMs(ms);
+    }
+
     if input.playing_audio {
         if input.focused {
-            // Smooth scrubber/time updates even without spectrum visualizer.
-            let hz = target_hz.min(if input.ultra_lite { 20 } else { 60 });
+            // Smooth scrubber/time updates without spinning high-refresh swapchains.
+            let hz = target_hz.min(if input.ultra_lite { 15 } else { 20 });
             let ms = (1000.0 / hz as f32).round().max(16.0) as u64;
             return FramePacing::AfterMs(ms);
         }
-        return FramePacing::AfterMs(120);
+        return FramePacing::AfterMs(200);
     }
 
-    // Idle & paused: save CPU/GPU while keeping quick responsiveness (events still wake immediately).
+    // Idle & paused: input/async events wake the UI immediately (0 ms latency), so heartbeat can stay gentle.
     if input.focused {
-        FramePacing::AfterMs(200)
+        FramePacing::AfterMs(500)
     } else {
-        FramePacing::AfterMs(400)
+        FramePacing::AfterMs(1500)
     }
 }
 
@@ -504,6 +511,42 @@ mod tests {
             has_pending_work: false,
         });
         assert_eq!(p, FramePacing::AfterMs(16));
+    }
+
+    #[test]
+    fn passive_playback_and_idle_avoid_high_refresh_spin() {
+        let base = FrameScheduleInput {
+            monitor_hz: 165,
+            fps_limit: None,
+            animations_active: false,
+            recent_interaction: false,
+            playing_audio: true,
+            visualizer_visible: true,
+            focused: true,
+            hidden_or_minimized: false,
+            widgets_active: false,
+            battery_or_game_mode: false,
+            ultra_lite: false,
+            lite: false,
+            has_pending_work: false,
+        };
+        assert_eq!(compute_frame_pacing(base), FramePacing::AfterMs(33));
+        assert_eq!(
+            compute_frame_pacing(FrameScheduleInput { visualizer_visible: false, ..base }),
+            FramePacing::AfterMs(50)
+        );
+        assert_eq!(
+            compute_frame_pacing(FrameScheduleInput { focused: false, ..base }),
+            FramePacing::AfterMs(200)
+        );
+        assert_eq!(
+            compute_frame_pacing(FrameScheduleInput {
+                playing_audio: false,
+                visualizer_visible: false,
+                ..base
+            }),
+            FramePacing::AfterMs(500)
+        );
     }
 
     #[test]

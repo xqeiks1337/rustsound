@@ -11,7 +11,7 @@ pub enum CloseBehavior {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub enum PerformanceProfile {
-    /// Полный режим: DX12/D3D11 Glass, 60+ FPS, обложки до 640px.
+    /// Полный режим: DX12/D3D11 Glass, 60+ FPS, обложки до 224px.
     #[default]
     Classic,
     /// Слабый ПК: без DWM blur и GPU-шейдеров, 30 FPS, обложки 160px.
@@ -35,7 +35,7 @@ impl PerformanceProfile {
 
     pub fn max_cover_px(self) -> u32 {
         match self {
-            Self::Classic => 640,
+            Self::Classic => 224,
             Self::Lite => 160,
             Self::UltraLite => 64,
         }
@@ -43,9 +43,9 @@ impl PerformanceProfile {
 
     pub fn max_cached_textures(self) -> usize {
         match self {
-            Self::Classic => 128,
-            Self::Lite => 48,
-            Self::UltraLite => 24,
+            Self::Classic => 32,
+            Self::Lite => 24,
+            Self::UltraLite => 16,
         }
     }
 
@@ -57,19 +57,6 @@ impl PerformanceProfile {
             _ => None,
         }
     }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
-pub enum WhisperModelPref {
-    #[default]
-    Base,
-    Small,
-}
-
-#[derive(Debug, Clone)]
-pub struct WhisperUiProgress {
-    pub label: String,
-    pub fraction: Option<f32>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -94,14 +81,12 @@ pub struct AppPrefs {
     pub center_player_controls: bool,
     #[serde(default)]
     pub transparent_window: bool,
-    #[serde(default = "default_true_pref")]
+    #[serde(skip)]
     pub linked_player: bool,
     #[serde(default)]
     pub linked_player_offset: [f32; 2],
     #[serde(default = "default_true_pref")]
     pub auto_trim_ram_cache: bool,
-    #[serde(default)]
-    pub whisper_model: WhisperModelPref,
     #[serde(default = "default_true_pref")]
     pub animations_enabled: bool,
     #[serde(default)]
@@ -112,6 +97,8 @@ pub struct AppPrefs {
     pub pause_on_device_disconnect: bool,
     #[serde(default)]
     pub perf_hud_open: bool,
+    #[serde(default)]
+    pub linux_ssd_decorations: bool,
 }
 
 fn default_true_pref() -> bool {
@@ -135,15 +122,15 @@ impl Default for AppPrefs {
             onboarding_done: false,
             center_player_controls: false,
             transparent_window: false,
-            linked_player: true,
+            linked_player: false,
             linked_player_offset: [0.0, 0.0],
             auto_trim_ram_cache: true,
-            whisper_model: WhisperModelPref::Base,
             animations_enabled: true,
             fps_limit: None,
             auto_skip_errors: true,
             pause_on_device_disconnect: true,
             perf_hud_open: false,
+            linux_ssd_decorations: false,
         }
     }
 }
@@ -215,5 +202,17 @@ impl NavPage {
             Self::PlaylistDetail => loc("Playlist", "Плейлист").to_string(),
             Self::Settings => tr("nav.settings"),
         }
+    }
+}
+
+#[cfg(test)]
+mod player_window_tests {
+    #[test]
+    fn old_floating_player_preference_does_not_restore_a_second_window() {
+        let mut saved = serde_json::to_value(super::AppPrefs::default()).unwrap();
+        saved["linked_player"] = serde_json::Value::Bool(true);
+        let restored: super::AppPrefs = serde_json::from_value(saved).unwrap();
+        assert!(!restored.linked_player);
+        assert!(!super::AppPrefs::default().linked_player);
     }
 }

@@ -975,6 +975,7 @@ pub fn parse_lrc(lrc: &str) -> Vec<LyricLine> {
             .strip_prefix("[offset:")
             .and_then(|s| s.strip_suffix(']'))
             && let Ok(ms) = off_inner.trim().parse::<f64>()
+            && ms.is_finite()
         {
             global_offset_secs = -(ms / 1000.0);
         }
@@ -1213,10 +1214,11 @@ fn parse_lrc_timestamp(tag: &str) -> Option<f64> {
     let (m_str, s_str) = tag.split_once(':')?;
     let mins: f64 = m_str.trim().parse().ok()?;
     let secs: f64 = s_str.trim().replace(':', ".").parse().ok()?;
-    if mins < 0.0 || secs < 0.0 || secs >= 60.0 {
+    if !mins.is_finite() || mins < 0.0 || !(0.0..60.0).contains(&secs) {
         return None;
     }
-    Some(mins * 60.0 + secs)
+    let timestamp = mins * 60.0 + secs;
+    timestamp.is_finite().then_some(timestamp)
 }
 
 fn url_encode(s: &str) -> String {

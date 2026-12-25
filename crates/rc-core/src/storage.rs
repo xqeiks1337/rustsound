@@ -97,7 +97,11 @@ impl AppPaths {
             .and_then(|p| p.parent().map(|d| d.to_path_buf()))
             .unwrap_or_else(|| PathBuf::from("."));
 
-        let is_portable = exe_dir.join("portable.flag").exists();
+        let is_system_install = cfg!(target_os = "linux")
+            && (exe_dir.starts_with("/usr")
+                || exe_dir.starts_with("/opt")
+                || exe_dir.starts_with("/var"));
+        let is_portable = !is_system_install && exe_dir.join("portable.flag").exists();
         let root = if is_portable {
             exe_dir.join("data")
         } else {
@@ -401,33 +405,109 @@ impl Storage {
     }
 
     pub fn save_soundcloud_session(&self, token: &str, profile: &crate::UserProfile) -> Result<()> {
-        self.save_session_with_refresh(token, profile, None)
+        self.save_browser_session(token, profile, &[], None)
     }
 
-    pub(crate) fn save_session_with_refresh(
+    /// Atomically persists the OAuth token, profile, scoped SoundCloud cookies, and real browser
+    /// `User-Agent` in one SQLite transaction encrypted via Windows DPAPI.
+    pub fn save_browser_session(
         &self,
         token: &str,
         profile: &crate::UserProfile,
-        refresh: Option<&crate::oauth::RefreshSession>,
+        cookies: &[rc_net::SoundCloudCookie],
+        user_agent: Option<&str>,
     ) -> Result<()> {
-        let token = dpapi::protect_bytes(token.as_bytes())?;
-        let refresh = refresh
-            .map(|value| -> Result<Vec<u8>> { dpapi::protect_bytes(&serde_json::to_vec(value)?) })
-            .transpose()?;
-        let profile = serde_json::to_vec(profile)?;
+        #[derive(serde::Serialize)]
+        struct PersistedScCookies<'a> {
+            account_id: u64,
+            cookies: &'a [rc_net::SoundCloudCookie],
+            user_agent: Option<&'a str>,
+        }
+        let token_blob = dpapi::protect_bytes(token.as_bytes())?;
+        let profile_bytes = serde_json::to_vec(profile)?;
+        let cookies_blob = if !cookies.is_empty() || user_agent.is_some() {
+            let payload = serde_json::to_vec(&PersistedScCookies {
+                account_id: profile.id,
+                cookies,
+                user_agent,
+            })?;
+            Some(dpapi::protect_bytes(&payload)?)
+        } else {
+            None
+        };
         let mut conn = self.conn.lock();
         let tx = conn.transaction()?;
+        let previous_account_id = tx
+            .query_row("SELECT val FROM kv WHERE key = 'cached_profile'", [], |row| {
+                row.get::<_, Vec<u8>>(0)
+            })
+            .optional()?
+            .and_then(|bytes| serde_json::from_slice::<crate::UserProfile>(&bytes).ok())
+            .map(|p| p.id);
         tx.execute(
             "INSERT INTO kv (key, val) VALUES ('oauth_token_dpapi', ?1), ('cached_profile', ?2)
              ON CONFLICT(key) DO UPDATE SET val = excluded.val",
-            params![token, profile],
+            params![token_blob, profile_bytes],
         )?;
-        if let Some(refresh) = refresh {
-            tx.execute("INSERT INTO kv (key, val) VALUES ('oauth_refresh_dpapi', ?1) ON CONFLICT(key) DO UPDATE SET val = excluded.val", params![refresh])?;
-        } else {
-            tx.execute("DELETE FROM kv WHERE key = 'oauth_refresh_dpapi'", [])?;
+        // Always clean up legacy OAuth-broker refresh tokens.
+        tx.execute("DELETE FROM kv WHERE key = 'oauth_refresh_dpapi'", [])?;
+        if let Some(blob) = cookies_blob {
+            tx.execute(
+                "INSERT INTO kv (key, val) VALUES ('sc_cookies_dpapi', ?1)
+                 ON CONFLICT(key) DO UPDATE SET val = excluded.val",
+                params![blob],
+            )?;
+        } else if previous_account_id.is_some_and(|prev| prev != profile.id) {
+            tx.execute("DELETE FROM kv WHERE key = 'sc_cookies_dpapi'", [])?;
         }
         tx.commit()?;
+        Ok(())
+    }
+
+    /// Сохраняет SoundCloud cookies (включая `datadome`) и User-Agent браузера под Windows DPAPI,
+    /// привязывая их к конкретному `account_id`.
+    pub fn save_sc_cookies(
+        &self,
+        account_id: u64,
+        cookies: &[rc_net::SoundCloudCookie],
+        user_agent: Option<&str>,
+    ) -> Result<()> {
+        #[derive(serde::Serialize)]
+        struct PersistedScCookies<'a> {
+            account_id: u64,
+            cookies: &'a [rc_net::SoundCloudCookie],
+            user_agent: Option<&'a str>,
+        }
+        let payload = serde_json::to_vec(&PersistedScCookies {
+            account_id,
+            cookies,
+            user_agent,
+        })?;
+        let protected = dpapi::protect_bytes(&payload)?;
+        self.set_kv_bytes("sc_cookies_dpapi", &protected)
+    }
+
+    /// Загружает сохранённые SoundCloud cookies и User-Agent браузера для указанного `account_id`.
+    pub fn load_sc_cookies(
+        &self,
+        account_id: u64,
+    ) -> Option<(Vec<rc_net::SoundCloudCookie>, Option<String>)> {
+        #[derive(serde::Deserialize)]
+        struct PersistedScCookies {
+            account_id: u64,
+            cookies: Vec<rc_net::SoundCloudCookie>,
+            user_agent: Option<String>,
+        }
+        let blob = self.get_kv_bytes("sc_cookies_dpapi")?;
+        let plain = dpapi::unprotect_bytes(&blob).ok()?;
+        let data: PersistedScCookies = serde_json::from_slice(&plain).ok()?;
+        (data.account_id == account_id).then_some((data.cookies, data.user_agent))
+    }
+
+    pub fn clear_sc_cookies(&self) -> Result<()> {
+        self.conn
+            .lock()
+            .execute("DELETE FROM kv WHERE key = 'sc_cookies_dpapi'", [])?;
         Ok(())
     }
 
@@ -445,6 +525,25 @@ impl Storage {
     pub fn merge_social_ids(&self, account: u64, kind: SocialKind, ids: &[u64]) -> Result<()> {
         let mut conn = self.conn.lock();
         let tx = conn.transaction()?;
+        {
+            let mut query = tx.prepare(
+                "INSERT OR IGNORE INTO social_ids_by_account (account_id, kind, entity_id) VALUES (?1, ?2, ?3)",
+            )?;
+            for id in ids {
+                query.execute(params![account as i64, kind as i32, *id as i64])?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn replace_social_ids(&self, account: u64, kind: SocialKind, ids: &[u64]) -> Result<()> {
+        let mut conn = self.conn.lock();
+        let tx = conn.transaction()?;
+        tx.execute(
+            "DELETE FROM social_ids_by_account WHERE account_id = ?1 AND kind = ?2",
+            params![account as i64, kind as i32],
+        )?;
         {
             let mut query = tx.prepare(
                 "INSERT OR IGNORE INTO social_ids_by_account (account_id, kind, entity_id) VALUES (?1, ?2, ?3)",
@@ -482,14 +581,9 @@ impl Storage {
         if s.trim().is_empty() { None } else { Some(s) }
     }
 
-    pub(crate) fn load_refresh_session(&self) -> Option<crate::oauth::RefreshSession> {
-        let cipher = self.get_kv_bytes("oauth_refresh_dpapi")?;
-        serde_json::from_slice(&dpapi::unprotect_bytes(&cipher).ok()?).ok()
-    }
-
     pub fn clear_oauth_token(&self) -> Result<()> {
         self.conn.lock().execute(
-            "DELETE FROM kv WHERE key IN ('oauth_token_dpapi', 'cached_profile', 'oauth_refresh_dpapi')",
+            "DELETE FROM kv WHERE key IN ('oauth_token_dpapi', 'cached_profile', 'oauth_refresh_dpapi', 'sc_cookies_dpapi')",
             [],
         )?;
         Ok(())
@@ -1404,6 +1498,65 @@ mod tests {
             assert!(!rep.is_complete(), "partial cleanup must NOT claim complete success");
             drop(_lock);
         }
+
+        drop(storage);
+        std::fs::remove_dir_all(paths.root).unwrap();
+    }
+
+    #[test]
+    fn sc_cookies_dpapi_roundtrip_account_isolation_and_clear_on_logout() {
+        let paths = test_paths("sc-cookies-dpapi");
+        std::fs::create_dir_all(&paths.root).unwrap();
+        let storage = Storage::open_at(paths.clone()).unwrap();
+
+        let cookies = vec![rc_net::SoundCloudCookie {
+            name: "datadome".into(),
+            value: "dd_valid_123~xyz".into(),
+            domain: ".soundcloud.com".into(),
+            path: "/".into(),
+            secure: true,
+            http_only: true,
+            expires: None,
+        }];
+        storage
+            .save_sc_cookies(101, &cookies, Some("Mozilla/5.0 Chrome/142.0.0.0"))
+            .unwrap();
+
+        let (loaded, ua) = storage.load_sc_cookies(101).expect("saved cookies must load");
+        assert_eq!(loaded, cookies);
+        assert_eq!(ua.as_deref(), Some("Mozilla/5.0 Chrome/142.0.0.0"));
+
+        // Must never leak cookies across different accounts
+        assert!(storage.load_sc_cookies(202).is_none());
+
+        // Switching accounts via save_soundcloud_session must clear previous account cookies
+        let profile_a = crate::UserProfile {
+            id: 101,
+            username: "alpha".into(),
+            ..Default::default()
+        };
+        storage
+            .save_soundcloud_session("2-101-token-aaaa", &profile_a)
+            .unwrap();
+        storage
+            .save_sc_cookies(101, &cookies, Some("Mozilla/5.0 Chrome/142.0.0.0"))
+            .unwrap();
+        let profile_b = crate::UserProfile {
+            id: 202,
+            username: "beta".into(),
+            ..Default::default()
+        };
+        storage
+            .save_soundcloud_session("2-202-token-bbbb", &profile_b)
+            .unwrap();
+        assert!(storage.load_sc_cookies(101).is_none());
+        assert!(storage.load_sc_cookies(202).is_none());
+
+        // clear_oauth_token (logout) must wipe saved cookies
+        storage.save_sc_cookies(202, &cookies, None).unwrap();
+        assert!(storage.load_sc_cookies(202).is_some());
+        storage.clear_oauth_token().unwrap();
+        assert!(storage.load_sc_cookies(202).is_none());
 
         drop(storage);
         std::fs::remove_dir_all(paths.root).unwrap();

@@ -134,12 +134,66 @@ impl DesktopWidgetsState {
         self.stats.click_through = next;
         next
     }
+
+    pub fn disable_all(&mut self) {
+        self.now_playing.enabled = false;
+        self.lyrics.enabled = false;
+        self.visualizer.enabled = false;
+        self.stats.enabled = false;
+    }
+
+    pub fn reset_positions(&mut self) {
+        let def = Self::default();
+        self.now_playing.pos = def.now_playing.pos;
+        self.now_playing.size = def.now_playing.size;
+        self.lyrics.pos = def.lyrics.pos;
+        self.lyrics.size = def.lyrics.size;
+        self.visualizer.pos = def.visualizer.pos;
+        self.visualizer.size = def.visualizer.size;
+        self.stats.pos = def.stats.pos;
+        self.stats.size = def.stats.size;
+    }
 }
+
+const TITLE_NOW_PLAYING: &str = "Rustsound — Now Playing";
+const TITLE_LYRICS: &str = "Rustsound — Lyrics";
+const TITLE_VISUALIZER: &str = "Rustsound — Visualizer";
+const TITLE_STATS: &str = "Rustsound — Monthly Stats";
+const TITLE_DETACHED_CAPSULE: &str = "Rustsound — Player Capsule";
 
 type AppliedStyles = HashMap<&'static str, (isize, WidgetLayer, bool)>;
 static APPLIED_STYLES: OnceLock<parking_lot::Mutex<AppliedStyles>> = OnceLock::new();
 
-fn sync_win32_widget_style(title: &'static str, cfg: &DesktopWidgetConfig) {
+pub fn clear_widget_style_cache(title: &'static str) {
+    if let Some(map) = APPLIED_STYLES.get() {
+        map.lock().remove(title);
+    }
+}
+
+pub fn clear_all_widget_style_caches() {
+    if let Some(map) = APPLIED_STYLES.get() {
+        map.lock().clear();
+    }
+}
+
+fn clamp_pos_to_virtual_screen(pos: [f32; 2], size: [f32; 2], ppp: f32) -> [f32; 2] {
+    let [vl, vt, vw, vh] = crate::win_dwm::virtual_screen_bounds_logical(ppp);
+    let max_x = (vl + vw - size[0].min(vw)).max(vl);
+    let max_y = (vt + vh - size[1].min(vh)).max(vt);
+    let x = if pos[0].is_finite() && pos[0] > -10_000.0 {
+        pos[0].clamp(vl, max_x)
+    } else {
+        vl + 40.0
+    };
+    let y = if pos[1].is_finite() && pos[1] > -10_000.0 {
+        pos[1].clamp(vt, max_y)
+    } else {
+        vt + 40.0
+    };
+    [x, y]
+}
+
+fn sync_win32_widget_style(vctx: &Context, title: &'static str, cfg: &DesktopWidgetConfig) {
     let hwnd = find_hwnd_by_title(title);
     if hwnd == 0 {
         return;
@@ -154,6 +208,11 @@ fn sync_win32_widget_style(title: &'static str, cfg: &DesktopWidgetConfig) {
     let desired = (hwnd, layer, cfg.click_through);
     let already_applied = guard.get(title).copied() == Some(desired);
     if !already_applied {
+        vctx.send_viewport_cmd(ViewportCommand::WindowLevel(match layer {
+            WidgetLayer::Desktop => WindowLevel::AlwaysOnBottom,
+            WidgetLayer::AlwaysOnTop => WindowLevel::AlwaysOnTop,
+            WidgetLayer::Normal => WindowLevel::Normal,
+        }));
         enable_transparent_rounded_viewport(hwnd);
         apply_desktop_widget_style(
             hwnd,
@@ -180,6 +239,10 @@ pub fn render_desktop_widgets(
     game_mode_hidden: bool,
 ) -> bool {
     if game_mode_hidden {
+        clear_widget_style_cache(TITLE_NOW_PLAYING);
+        clear_widget_style_cache(TITLE_LYRICS);
+        clear_widget_style_cache(TITLE_VISUALIZER);
+        clear_widget_style_cache(TITLE_STATS);
         return false;
     }
     let mut dirty = false;
@@ -187,15 +250,23 @@ pub fn render_desktop_widgets(
     if state.now_playing.enabled {
         dirty |=
             render_now_playing_widget(ctx, &mut state.now_playing, snap, audio, images, accent);
+    } else {
+        clear_widget_style_cache(TITLE_NOW_PLAYING);
     }
     if state.lyrics.enabled {
         dirty |= render_lyrics_widget(ctx, &mut state.lyrics, snap, current_lyric_line, accent);
+    } else {
+        clear_widget_style_cache(TITLE_LYRICS);
     }
     if state.visualizer.enabled {
         dirty |= render_visualizer_widget(ctx, &mut state.visualizer, snap, accent);
+    } else {
+        clear_widget_style_cache(TITLE_VISUALIZER);
     }
     if state.stats.enabled {
         dirty |= render_stats_widget(ctx, &mut state.stats, month_stats, accent);
+    } else {
+        clear_widget_style_cache(TITLE_STATS);
     }
     dirty
 }
@@ -225,12 +296,19 @@ pub fn render_detached_player_capsule(
     accent: Color32,
 ) -> bool {
     if !cfg.visible || !cfg.detached {
+        clear_widget_style_cache(TITLE_DETACHED_CAPSULE);
         return false;
     }
 
     let id = ViewportId::from_hash_of("rustsound_detached_player_capsule");
-    let title = "Rustsound — Player Capsule";
-    let near_top = cfg.detached_pos[1] <= 18.0;
+    let title = TITLE_DETACHED_CAPSULE;
+    let ppp = ctx.pixels_per_point().max(1.0);
+    let safe_sz = [
+        cfg.size[0].clamp(440.0, 860.0),
+        cfg.size[1].clamp(64.0, 92.0),
+    ];
+    let clamped_pos = clamp_pos_to_virtual_screen(cfg.detached_pos, safe_sz, ppp);
+    let near_top = clamped_pos[1] <= 18.0;
     let island_mode = cfg.dynamic_island || near_top;
 
     // Remember hover expansion cleanly per viewport
@@ -242,10 +320,7 @@ pub fn render_detached_player_capsule(
     } else if island_mode {
         Vec2::new(470.0, 96.0)
     } else {
-        Vec2::new(
-            cfg.size[0].clamp(440.0, 860.0),
-            cfg.size[1].clamp(64.0, 92.0),
-        )
+        Vec2::new(safe_sz[0], safe_sz[1])
     };
 
     let transparent = ctx.data(|data| {
@@ -257,7 +332,7 @@ pub fn render_detached_player_capsule(
         .with_decorations(false)
         .with_transparent(transparent)
         .with_resizable(false)
-        .with_position(Pos2::new(cfg.detached_pos[0], cfg.detached_pos[1]))
+        .with_position(Pos2::new(clamped_pos[0], clamped_pos[1]))
         .with_inner_size(desired_size)
         .with_taskbar(false)
         .with_window_level(WindowLevel::AlwaysOnTop);
@@ -269,6 +344,7 @@ pub fn render_detached_player_capsule(
         paint_opaque_background(&vctx);
         if vctx.input(|i| i.viewport().close_requested()) {
             cfg.detached = false;
+            clear_widget_style_cache(title);
             dirty = true;
             return;
         }
@@ -293,6 +369,10 @@ pub fn render_detached_player_capsule(
         }
         vctx.input(|i| {
             if let Some(outer) = i.viewport().outer_rect
+                && outer.min.x.is_finite()
+                && outer.min.y.is_finite()
+                && outer.min.x > -10_000.0
+                && outer.min.y > -10_000.0
                 && ((outer.min.x - cfg.detached_pos[0]).abs() > 4.0
                     || (outer.min.y - cfg.detached_pos[1]).abs() > 4.0)
             {
@@ -426,6 +506,7 @@ pub fn render_detached_player_capsule(
                                 .clicked()
                                 {
                                     cfg.detached = false;
+                                    clear_widget_style_cache(title);
                                     dirty = true;
                                 }
                                 if icon_btn(
@@ -535,21 +616,36 @@ pub fn render_detached_player_capsule(
     dirty
 }
 
-fn widget_viewport_builder(title: &str, cfg: &DesktopWidgetConfig) -> ViewportBuilder {
+fn widget_viewport_builder(
+    ctx: &Context,
+    title: &str,
+    cfg: &DesktopWidgetConfig,
+) -> ViewportBuilder {
     let layer = if cfg.always_on_top {
         WidgetLayer::AlwaysOnTop
     } else {
         cfg.layer
     };
+    let transparent = ctx.data(|data| {
+        data.get_temp::<bool>(egui::Id::unique("rustsound_transparent_window"))
+            .unwrap_or(false)
+    });
+    let ppp = ctx.pixels_per_point().max(1.0);
+    let safe_sz = [cfg.size[0].clamp(220.0, 920.0), cfg.size[1].clamp(72.0, 560.0)];
+    let clamped_pos = clamp_pos_to_virtual_screen(cfg.pos, safe_sz, ppp);
     let mut vb = ViewportBuilder::default()
         .with_title(title)
         .with_decorations(false)
-        .with_transparent(true)
+        .with_transparent(transparent)
         .with_resizable(true)
-        .with_position(Pos2::new(cfg.pos[0], cfg.pos[1]))
-        .with_inner_size(Vec2::new(cfg.size[0], cfg.size[1]))
+        .with_min_inner_size(Vec2::new(220.0, 72.0))
+        .with_position(Pos2::new(clamped_pos[0], clamped_pos[1]))
+        .with_inner_size(Vec2::new(safe_sz[0], safe_sz[1]))
         .with_taskbar(false)
-        .with_mouse_passthrough(cfg.click_through);
+        // Drive Ghost click-through strictly via Win32 WS_EX_TRANSPARENT + WM_NCHITTEST -> HTTRANSPARENT
+        // AFTER transparent DX12 setup; enabling winit's mouse_passthrough at creation sets WS_EX_LAYERED
+        // early and turns widget rounded corners solid white.
+        .with_mouse_passthrough(false);
     vb = vb.with_window_level(match layer {
         WidgetLayer::Desktop => WindowLevel::AlwaysOnBottom,
         WidgetLayer::AlwaysOnTop => WindowLevel::AlwaysOnTop,
@@ -562,12 +658,20 @@ fn sync_viewport_geometry(ctx: &Context, cfg: &mut DesktopWidgetConfig) -> bool 
     let mut changed = false;
     ctx.input(|i| {
         if let Some(outer) = i.viewport().outer_rect
+            && outer.min.x.is_finite()
+            && outer.min.y.is_finite()
+            && outer.min.x > -10_000.0
+            && outer.min.y > -10_000.0
             && ((outer.min.x - cfg.pos[0]).abs() > 4.0 || (outer.min.y - cfg.pos[1]).abs() > 4.0)
         {
             cfg.pos = [outer.min.x, outer.min.y];
             changed = true;
         }
         if let Some(inner) = i.viewport().inner_rect
+            && inner.width().is_finite()
+            && inner.height().is_finite()
+            && inner.width() >= 180.0
+            && inner.height() >= 64.0
             && ((inner.width() - cfg.size[0]).abs() > 4.0
                 || (inner.height() - cfg.size[1]).abs() > 4.0)
         {
@@ -586,9 +690,8 @@ fn render_now_playing_widget(
     images: &mut ImageStore,
     accent: Color32,
 ) -> bool {
-    const TITLE: &str = "Rustsound — Now Playing";
     let id = ViewportId::from_hash_of("rustsound_widget_now_playing");
-    let vb = widget_viewport_builder(TITLE, cfg);
+    let vb = widget_viewport_builder(ctx, TITLE_NOW_PLAYING, cfg);
     let mut dirty = false;
 
     ctx.show_viewport_immediate(id, vb, |vui, _class| {
@@ -596,10 +699,11 @@ fn render_now_playing_widget(
         paint_opaque_background(&vctx);
         if vctx.input(|i| i.viewport().close_requested()) {
             cfg.enabled = false;
+            clear_widget_style_cache(TITLE_NOW_PLAYING);
             dirty = true;
             return;
         }
-        sync_win32_widget_style(TITLE, cfg);
+        sync_win32_widget_style(&vctx, TITLE_NOW_PLAYING, cfg);
         dirty |= sync_viewport_geometry(&vctx, cfg);
 
         let alpha = (cfg.opacity.clamp(0.2, 0.98) * 255.0) as u8;
@@ -640,12 +744,16 @@ fn render_now_playing_widget(
 
                     ui.vertical(|ui| {
                         ui.horizontal(|ui| {
+                            let title_w = (ui.available_width() - 26.0).max(40.0);
                             let title = snap
                                 .current_track
                                 .as_ref()
-                                .map(|t| t.title.chars().take(24).collect::<String>())
+                                .map(|t| t.title.clone())
                                 .unwrap_or_else(|| "Rustsound".to_string());
-                            ui.label(txt_bold(title, 13.0, Color32::WHITE));
+                            ui.add_sized(
+                                [title_w, 18.0],
+                                egui::Label::new(txt_bold(title, 13.0, Color32::WHITE)).truncate(),
+                            );
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                 if icon_btn(
                                     ui,
@@ -662,6 +770,7 @@ fn render_now_playing_widget(
                                 .clicked()
                                 {
                                     cfg.enabled = false;
+                                    clear_widget_style_cache(TITLE_NOW_PLAYING);
                                     dirty = true;
                                 }
                             });
@@ -745,9 +854,8 @@ fn render_lyrics_widget(
     current_line: Option<&str>,
     accent: Color32,
 ) -> bool {
-    const TITLE: &str = "Rustsound — Lyrics";
     let id = ViewportId::from_hash_of("rustsound_widget_lyrics");
-    let vb = widget_viewport_builder(TITLE, cfg);
+    let vb = widget_viewport_builder(ctx, TITLE_LYRICS, cfg);
     let mut dirty = false;
 
     ctx.show_viewport_immediate(id, vb, |vui, _class| {
@@ -755,10 +863,11 @@ fn render_lyrics_widget(
         paint_opaque_background(&vctx);
         if vctx.input(|i| i.viewport().close_requested()) {
             cfg.enabled = false;
+            clear_widget_style_cache(TITLE_LYRICS);
             dirty = true;
             return;
         }
-        sync_win32_widget_style(TITLE, cfg);
+        sync_win32_widget_style(&vctx, TITLE_LYRICS, cfg);
         dirty |= sync_viewport_geometry(&vctx, cfg);
 
         let alpha = (cfg.opacity.clamp(0.16, 0.96) * 255.0) as u8;
@@ -785,12 +894,16 @@ fn render_lyrics_widget(
                     }
                 }
                 ui.horizontal(|ui| {
+                    let track_w = (ui.available_width() - 24.0).max(40.0);
                     let track_lbl = snap
                         .current_track
                         .as_ref()
-                        .map(|t| t.title.chars().take(34).collect::<String>())
+                        .map(|t| t.title.clone())
                         .unwrap_or_else(|| "Lyrics".to_string());
-                    ui.label(txt_med(track_lbl, 11.0, accent));
+                    ui.add_sized(
+                        [track_w, 16.0],
+                        egui::Label::new(txt_med(track_lbl, 11.0, accent)).truncate(),
+                    );
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         if icon_btn(
                             ui,
@@ -807,6 +920,7 @@ fn render_lyrics_widget(
                         .clicked()
                         {
                             cfg.enabled = false;
+                            clear_widget_style_cache(TITLE_LYRICS);
                             dirty = true;
                         }
                     });
@@ -817,10 +931,13 @@ fn render_lyrics_widget(
                     "♪ Текст песни пока не загружен",
                 ));
                 ui.vertical_centered(|ui| {
-                    ui.label(
-                        egui::RichText::new(line)
-                            .font(font_bold(17.0))
-                            .color(Color32::WHITE),
+                    ui.add(
+                        egui::Label::new(
+                            egui::RichText::new(line)
+                                .font(font_bold(17.0))
+                                .color(Color32::WHITE),
+                        )
+                        .wrap(),
                     );
                 });
             });
@@ -835,9 +952,8 @@ fn render_visualizer_widget(
     snap: &PlaybackSnapshot,
     accent: Color32,
 ) -> bool {
-    const TITLE: &str = "Rustsound — Visualizer";
     let id = ViewportId::from_hash_of("rustsound_widget_visualizer");
-    let vb = widget_viewport_builder(TITLE, cfg);
+    let vb = widget_viewport_builder(ctx, TITLE_VISUALIZER, cfg);
     let mut dirty = false;
 
     ctx.show_viewport_immediate(id, vb, |vui, _class| {
@@ -845,10 +961,11 @@ fn render_visualizer_widget(
         paint_opaque_background(&vctx);
         if vctx.input(|i| i.viewport().close_requested()) {
             cfg.enabled = false;
+            clear_widget_style_cache(TITLE_VISUALIZER);
             dirty = true;
             return;
         }
-        sync_win32_widget_style(TITLE, cfg);
+        sync_win32_widget_style(&vctx, TITLE_VISUALIZER, cfg);
         dirty |= sync_viewport_geometry(&vctx, cfg);
 
         let alpha = (cfg.opacity.clamp(0.16, 0.96) * 255.0) as u8;
@@ -865,9 +982,14 @@ fn render_visualizer_widget(
             )
             .show(vui, |ui| {
                 let rect = ui.max_rect();
+                let close_r = Rect::from_min_size(
+                    Pos2::new(rect.right() - 22.0, rect.top()),
+                    Vec2::splat(20.0),
+                );
+                let cresp = ui.interact(close_r, ui.scope_id().with("w_vis_x"), Sense::click());
                 if !cfg.click_through {
                     let drag = ui.interact(rect, ui.scope_id().with("w_vis_drag"), Sense::drag());
-                    if drag.drag_started_by(egui::PointerButton::Primary) {
+                    if !cresp.hovered() && drag.drag_started_by(egui::PointerButton::Primary) {
                         vctx.send_viewport_cmd(ViewportCommand::StartDrag);
                     }
                 }
@@ -888,19 +1010,26 @@ fn render_visualizer_widget(
                     p.rect_filled(bar_r, CornerRadius::same(2), c);
                 }
 
-                let close_r = Rect::from_min_size(
-                    Pos2::new(rect.right() - 20.0, rect.top()),
-                    Vec2::splat(18.0),
-                );
-                let cresp = ui.interact(close_r, ui.scope_id().with("w_vis_x"), Sense::click());
+                if cresp.hovered() {
+                    p.rect_filled(
+                        close_r,
+                        CornerRadius::same(6),
+                        Color32::from_rgba_unmultiplied(255, 255, 255, 36),
+                    );
+                }
                 draw_icon(
                     p,
-                    close_r.shrink(3.0),
+                    close_r.shrink(4.0),
                     Icon::Close,
-                    Color32::from_rgba_unmultiplied(255, 255, 255, 140),
+                    if cresp.hovered() {
+                        Color32::WHITE
+                    } else {
+                        Color32::from_rgba_unmultiplied(255, 255, 255, 165)
+                    },
                 );
                 if cresp.clicked() {
                     cfg.enabled = false;
+                    clear_widget_style_cache(TITLE_VISUALIZER);
                     dirty = true;
                 }
             });
@@ -915,9 +1044,8 @@ fn render_stats_widget(
     stats: &StatsSummary,
     accent: Color32,
 ) -> bool {
-    const TITLE: &str = "Rustsound — Monthly Stats";
     let id = ViewportId::from_hash_of("rustsound_widget_stats");
-    let vb = widget_viewport_builder(TITLE, cfg);
+    let vb = widget_viewport_builder(ctx, TITLE_STATS, cfg);
     let mut dirty = false;
 
     ctx.show_viewport_immediate(id, vb, |vui, _class| {
@@ -925,10 +1053,11 @@ fn render_stats_widget(
         paint_opaque_background(&vctx);
         if vctx.input(|i| i.viewport().close_requested()) {
             cfg.enabled = false;
+            clear_widget_style_cache(TITLE_STATS);
             dirty = true;
             return;
         }
-        sync_win32_widget_style(TITLE, cfg);
+        sync_win32_widget_style(&vctx, TITLE_STATS, cfg);
         dirty |= sync_viewport_geometry(&vctx, cfg);
 
         let alpha = (cfg.opacity.clamp(0.2, 0.96) * 255.0) as u8;
@@ -975,6 +1104,7 @@ fn render_stats_widget(
                         .clicked()
                         {
                             cfg.enabled = false;
+                            clear_widget_style_cache(TITLE_STATS);
                             dirty = true;
                         }
                     });
@@ -1009,10 +1139,13 @@ fn render_stats_widget(
                 });
                 if let Some(top) = stats.top_artists.first() {
                     ui.add_space(6.0);
-                    ui.label(
-                        egui::RichText::new(format!("#1 {}", top.artist))
-                            .font(font_medium(12.0))
-                            .color(Color32::from_rgb(230, 232, 240)),
+                    ui.add(
+                        egui::Label::new(
+                            egui::RichText::new(format!("#1 {}", top.artist))
+                                .font(font_medium(12.0))
+                                .color(Color32::from_rgb(230, 232, 240)),
+                        )
+                        .truncate(),
                     );
                 }
             });

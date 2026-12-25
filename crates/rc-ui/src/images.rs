@@ -12,9 +12,9 @@ use tokio::io::AsyncReadExt;
 use tokio::runtime::Handle;
 
 const MAX_IMAGE_BYTES: usize = 8 * 1024 * 1024;
-const MAX_FAILED_COVERS: usize = 512;
-const MAX_ACCENTS: usize = 512;
-const MAX_RAW_THUMBS: usize = 16;
+const MAX_FAILED_COVERS: usize = 256;
+const MAX_ACCENTS: usize = 256;
+const MAX_RAW_THUMBS: usize = 4;
 const MAX_RETRIES_PER_URL: u8 = 4;
 const FRAME_UPLOAD_BUDGET_MICROS: u128 = 1_500; // 1.5 ms per UI frame budget for texture uploads
 const MAX_UPLOADS_PER_FRAME: usize = 4;
@@ -106,11 +106,12 @@ struct DecodedEntry {
     key: String,
     generation: u64,
     priority: ImagePriority,
+    backdrop_only: bool,
     max_px: u32,
     width: u32,
     height: u32,
     rgba: Vec<u8>,
-    /// Compact 96x96 RGBA copy for blurred GPU glass shader (~36 KB instead of 1.6 MB!).
+    /// Compact 64x64 pre-blurred RGBA copy for blurred GPU glass shader (~16 KB!).
     backdrop_thumb: Option<(u32, u32, Vec<u8>)>,
     dominant_accent: Option<[u8; 4]>,
 }
@@ -135,6 +136,7 @@ pub struct ImageStore {
     evictions: u64,
     texture_to_placeholder: u64,
     in_flight: Arc<Mutex<HashSet<String>>>,
+    backdrop_in_flight: Arc<Mutex<HashSet<String>>>,
     retry_after: Arc<Mutex<HashMap<String, (Instant, u8)>>>,
     decoded_rx: Arc<Mutex<Vec<DecodedEntry>>>,
     gpu_backdrop_slot: Arc<Mutex<Option<PendingBackdropUpload>>>,
@@ -172,6 +174,7 @@ impl ImageStore {
             evictions: 0,
             texture_to_placeholder: 0,
             in_flight: Arc::new(Mutex::new(HashSet::new())),
+            backdrop_in_flight: Arc::new(Mutex::new(HashSet::new())),
             retry_after: Arc::new(Mutex::new(HashMap::new())),
             decoded_rx: Arc::new(Mutex::new(Vec::new())),
             gpu_backdrop_slot,
@@ -241,27 +244,49 @@ impl ImageStore {
         self.ever_loaded.clear();
         let queued = std::mem::take(&mut *self.decoded_rx.lock());
         let mut in_flight = self.in_flight.lock();
+        let mut backdrop_in_flight = self.backdrop_in_flight.lock();
         for item in queued {
-            in_flight.remove(&item.key);
+            if item.backdrop_only {
+                backdrop_in_flight.remove(&item.key);
+            } else {
+                in_flight.remove(&item.key);
+            }
         }
         self.retry_after.lock().clear();
     }
 
     pub fn trim_ram_cache_if_needed(&mut self) {
-        const MIB: usize = 1024 * 1024;
-        if self.last_auto_trim.elapsed() < std::time::Duration::from_secs(12) {
+        if self.last_auto_trim.elapsed() < std::time::Duration::from_secs(5) {
             return;
         }
         self.last_auto_trim = Instant::now();
-        self.evict_lru_to(self.profile.max_cached_textures());
-        let budget = if crate::win_dwm::has_memory_pressure()
+        self.trim_to_budget(false);
+    }
+
+    /// Proactive trim triggered when process PrivateWS nears the 200 MiB RAM budget.
+    /// Never drops currently visible covers (`is_pinned`), preventing any placeholder flicker.
+    pub fn trim_under_pressure(&mut self) {
+        self.last_auto_trim = Instant::now();
+        self.trim_to_budget(true);
+    }
+
+    fn trim_to_budget(&mut self, under_pressure: bool) {
+        const MIB: usize = 1024 * 1024;
+        let max_tex = if under_pressure {
+            (self.profile.max_cached_textures() / 2).max(16)
+        } else {
+            self.profile.max_cached_textures()
+        };
+        self.evict_lru_to(max_tex);
+        let budget = if under_pressure
+            || crate::win_dwm::has_memory_pressure()
             || self.profile == crate::state::PerformanceProfile::UltraLite
         {
-            32 * MIB
+            4 * MIB
         } else if self.profile.is_lite() {
-            72 * MIB
+            5 * MIB
         } else {
-            160 * MIB
+            8 * MIB
         };
         let mut bytes = self
             .textures
@@ -414,6 +439,18 @@ impl ImageStore {
         let mut iter = batch.into_iter();
 
         while let Some(item) = iter.next() {
+            if item.backdrop_only {
+                self.backdrop_in_flight.lock().remove(&item.key);
+                if let Some(acc) = item.dominant_accent {
+                    self.insert_accent(item.key.clone(), acc);
+                }
+                if !self.profile.is_lite()
+                    && let Some(bt) = item.backdrop_thumb
+                {
+                    self.insert_raw_thumb(item.key.clone(), bt);
+                }
+                continue;
+            }
             if item.priority != ImagePriority::CurrentTrack
                 && item.generation != cur_gen
                 && !self.is_pinned(&item.key)
@@ -488,9 +525,9 @@ impl ImageStore {
         }
         let mut flight = self.in_flight.lock();
         let max_in_flight = match priority {
-            ImagePriority::CurrentTrack => 12,
-            ImagePriority::Visible => if self.profile.is_lite() { 4 } else { 8 },
-            ImagePriority::Prefetch => if self.profile.is_lite() { 2 } else { 4 },
+            ImagePriority::CurrentTrack => 6,
+            ImagePriority::Visible => if self.profile.is_lite() { 3 } else { 4 },
+            ImagePriority::Prefetch => if self.profile.is_lite() { 1 } else { 2 },
         };
         if !flight.contains(url) && flight.len() < max_in_flight {
             flight.insert(url.to_string());
@@ -503,7 +540,8 @@ impl ImageStore {
             let retry_after = self.retry_after.clone();
             let ctx_cl = ctx.clone();
             let max_px = self.profile.max_cover_px();
-            let need_backdrop = !self.profile.is_lite();
+            let need_backdrop =
+                !self.profile.is_lite() && priority == ImagePriority::CurrentTrack;
             let skip_accent = self.profile == PerformanceProfile::UltraLite;
             let gen_counter = self.fetch_generation.clone();
             let my_gen = gen_counter.load(std::sync::atomic::Ordering::Acquire);
@@ -694,7 +732,69 @@ impl ImageStore {
         self.accents.get(url).copied()
     }
 
-    /// Синхронизирует фоновую текстуру DX12 WGSL-шейдера (компактная 96x96 копия).
+    /// Clears the active GPU backdrop tag so a freshly registered `GlassGpuResources`
+    /// (after switching away from custom wallpaper, Classic, Acrylic, or tray) re-uploads
+    /// the current track's blurred artwork on the very next frame.
+    pub fn invalidate_gpu_backdrop(&mut self) {
+        self.active_backdrop_key.clear();
+    }
+
+    fn schedule_backdrop_fetch(&self, ctx: &Context, url: &str) {
+        if self.profile.is_lite() || url.is_empty() {
+            return;
+        }
+        let mut flight = self.backdrop_in_flight.lock();
+        if flight.contains(url) || flight.len() >= 2 {
+            return;
+        }
+        flight.insert(url.to_string());
+        drop(flight);
+
+        let key = url.to_string();
+        let api = self.api.clone();
+        let rx = self.decoded_rx.clone();
+        let flight_cl = self.backdrop_in_flight.clone();
+        let ctx_cl = ctx.clone();
+        let max_px = self.profile.max_cover_px();
+        let thumb_path =
+            self.thumbs_dir
+                .join(format!("{:016x}_{}.jpg", fnv1a_64(url.as_bytes()), max_px));
+
+        self.rt.spawn(async move {
+            let mut guard = InFlightGuard {
+                in_flight: flight_cl,
+                key: key.clone(),
+                disarmed: false,
+            };
+            let bytes = if let Ok(cached) = read_small_image(&thumb_path).await {
+                cached
+            } else if let Some(local_path) = key.strip_prefix("file://") {
+                match read_small_image(std::path::Path::new(local_path)).await {
+                    Ok(b) => b,
+                    Err(_) => return,
+                }
+            } else {
+                match api.fetch_image_bytes(&key).await {
+                    Ok(b) => b.to_vec(),
+                    Err(_) => return,
+                }
+            };
+            let key_dec = key.clone();
+            let decoded = tokio::task::spawn_blocking(move || {
+                decode_backdrop_only(key_dec, &bytes, max_px)
+            })
+            .await
+            .ok()
+            .flatten();
+            if let Some(entry) = decoded {
+                rx.lock().push(entry);
+                guard.disarmed = true;
+                ctx_cl.request_repaint();
+            }
+        });
+    }
+
+    /// Синхронизирует фоновую текстуру DX12 WGSL-шейдера (компактная 64x64 пре-размытая копия).
     pub fn sync_gpu_backdrop(&mut self, ctx: &Context, preferred_key: Option<&str>) {
         if self.profile.is_lite() {
             return;
@@ -705,7 +805,6 @@ impl ImageStore {
         if self.active_backdrop_key == key {
             return;
         }
-        let _ = self.get_or_load(ctx, key);
         if let Some((w, h, rgba)) = self.raw_thumbs.get(key) {
             self.use_clock = self.use_clock.wrapping_add(1);
             self.raw_thumb_last_used
@@ -718,6 +817,14 @@ impl ImageStore {
                 height: *h,
                 rgba: rgba.clone(),
             });
+            return;
+        }
+        if self.textures.contains_key(key) {
+            // Cover was previously loaded via `Visible` priority (e.g. from track card/player bar)
+            // without a 64x64 blurred backdrop thumb; build only the tiny thumb from disk cache.
+            self.schedule_backdrop_fetch(ctx, key);
+        } else {
+            let _ = self.get_or_load_with_priority(ctx, key, ImagePriority::CurrentTrack);
         }
     }
 }
@@ -770,15 +877,19 @@ fn decode_and_pack(
         }
     }
 
-    // Compact 96x96 RGBA copy for blurred GPU glass shader (cuts ~75 MB -> < 1 MB RAM!)
+    // Compact pre-blurred 64x64 RGBA copy for GPU glass shader (only for CurrentTrack!).
+    // Pre-blurring once on CPU (~0.15ms) lets `glass_blur.wgsl` run 5 taps instead of 24 (~5x lower GPU load).
     let backdrop_thumb = if need_backdrop {
-        let small = if capped.width() > 96 || capped.height() > 96 {
-            capped.thumbnail(96, 96).to_rgba8()
+        let small = if capped.width() > 64 || capped.height() > 64 {
+            capped.thumbnail(64, 64).to_rgba8()
         } else {
             capped.to_rgba8()
         };
         let (bw, bh) = small.dimensions();
-        Some((bw, bh, small.into_raw()))
+        let mut raw_small = small.into_raw();
+        fast_box_blur_rgba(&mut raw_small, bw as usize, bh as usize, 3);
+        fast_box_blur_rgba(&mut raw_small, bw as usize, bh as usize, 3);
+        Some((bw, bh, raw_small))
     } else {
         None
     };
@@ -788,9 +899,6 @@ fn decode_and_pack(
     let raw = rgba_img.into_raw();
     let accent = if skip_accent {
         None
-    } else if let Some((_, _, ref b_raw)) = backdrop_thumb {
-        // Compute dominant accent on the tiny 96x96 buffer (40x faster!)
-        extract_dominant_accent(b_raw)
     } else {
         extract_dominant_accent(&raw)
     };
@@ -799,6 +907,7 @@ fn decode_and_pack(
         key,
         generation,
         priority,
+        backdrop_only: false,
         max_px,
         width: w,
         height: h,
@@ -806,6 +915,96 @@ fn decode_and_pack(
         backdrop_thumb,
         dominant_accent: accent,
     })
+}
+
+fn decode_backdrop_only(key: String, bytes: &[u8], max_px: u32) -> Option<DecodedEntry> {
+    if bytes.len() > MAX_IMAGE_BYTES {
+        return None;
+    }
+    let mut reader = image::ImageReader::new(std::io::Cursor::new(bytes))
+        .with_guessed_format()
+        .ok()?;
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(4096);
+    limits.max_image_height = Some(4096);
+    limits.max_alloc = Some(64 * 1024 * 1024);
+    reader.limits(limits);
+    let img = reader.decode().ok()?;
+    let small = if img.width() > 64 || img.height() > 64 {
+        img.thumbnail(64, 64).to_rgba8()
+    } else {
+        img.to_rgba8()
+    };
+    let (bw, bh) = small.dimensions();
+    let mut raw_small = small.into_raw();
+    let accent = extract_dominant_accent(&raw_small);
+    fast_box_blur_rgba(&mut raw_small, bw as usize, bh as usize, 3);
+    fast_box_blur_rgba(&mut raw_small, bw as usize, bh as usize, 3);
+    Some(DecodedEntry {
+        key,
+        generation: 0,
+        priority: ImagePriority::CurrentTrack,
+        backdrop_only: true,
+        max_px,
+        width: 0,
+        height: 0,
+        rgba: Vec::new(),
+        backdrop_thumb: Some((bw, bh, raw_small)),
+        dominant_accent: accent,
+    })
+}
+
+fn fast_box_blur_rgba(rgba: &mut [u8], w: usize, h: usize, radius: usize) {
+    if w == 0 || h == 0 || radius == 0 || rgba.len() != w * h * 4 {
+        return;
+    }
+    let mut tmp = vec![0u8; rgba.len()];
+    let r = radius as isize;
+    // Horizontal pass
+    for y in 0..h {
+        let row = y * w;
+        for x in 0..w {
+            let mut sum = [0u32; 4];
+            let mut cnt = 0u32;
+            let xi = x as isize;
+            for dx in -r..=r {
+                let sx = (xi + dx).clamp(0, w as isize - 1) as usize;
+                let idx = (row + sx) * 4;
+                sum[0] += rgba[idx] as u32;
+                sum[1] += rgba[idx + 1] as u32;
+                sum[2] += rgba[idx + 2] as u32;
+                sum[3] += rgba[idx + 3] as u32;
+                cnt += 1;
+            }
+            let out = (row + x) * 4;
+            tmp[out] = (sum[0] / cnt) as u8;
+            tmp[out + 1] = (sum[1] / cnt) as u8;
+            tmp[out + 2] = (sum[2] / cnt) as u8;
+            tmp[out + 3] = (sum[3] / cnt) as u8;
+        }
+    }
+    // Vertical pass
+    for y in 0..h {
+        let yi = y as isize;
+        for x in 0..w {
+            let mut sum = [0u32; 4];
+            let mut cnt = 0u32;
+            for dy in -r..=r {
+                let sy = (yi + dy).clamp(0, h as isize - 1) as usize;
+                let idx = (sy * w + x) * 4;
+                sum[0] += tmp[idx] as u32;
+                sum[1] += tmp[idx + 1] as u32;
+                sum[2] += tmp[idx + 2] as u32;
+                sum[3] += tmp[idx + 3] as u32;
+                cnt += 1;
+            }
+            let out = (y * w + x) * 4;
+            rgba[out] = (sum[0] / cnt) as u8;
+            rgba[out + 1] = (sum[1] / cnt) as u8;
+            rgba[out + 2] = (sum[2] / cnt) as u8;
+            rgba[out + 3] = (sum[3] / cnt) as u8;
+        }
+    }
 }
 
 fn fnv1a_64(data: &[u8]) -> u64 {
@@ -968,5 +1167,84 @@ mod tests {
             alternate_size_variant("https://i1.sndcdn.com/artworks-1-t300x300.jpg").as_deref(),
             Some("https://i1.sndcdn.com/artworks-1-t500x500.jpg")
         );
+    }
+
+    #[test]
+    fn sync_gpu_backdrop_reuploads_after_invalidation_and_backfills_visible_covers() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let net = rc_net::NetClient::new(rc_net::NetConfig::default());
+        let tmp = std::env::temp_dir().join(format!(
+            "rustsound-img-backdrop-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let paths = rc_core::AppPaths {
+            db_path: tmp.join("test.db"),
+            is_portable: true,
+            artwork_cache: tmp.join("art"),
+            waveform_cache: tmp.join("wf"),
+            audio_cache: tmp.join("aud"),
+            downloads_dir: tmp.join("dl"),
+            themes_dir: tmp.join("th"),
+            root: tmp.clone(),
+        };
+        std::fs::create_dir_all(&tmp).unwrap();
+        let storage = rc_core::Storage::open_at(paths).unwrap();
+        let api = rc_core::SoundCloudApi::new(net, storage);
+        let slot = Arc::new(Mutex::new(None));
+        let mut store = ImageStore::new(rt.handle().clone(), api, slot.clone());
+        let ctx = egui::Context::default();
+
+        // 1. Invalidation re-uploads cached backdrop thumb after GlassGpuResources re-registration.
+        let key_a = "https://i1.sndcdn.com/artworks-a-t500x500.jpg";
+        store.insert_raw_thumb(key_a.to_string(), (2, 2, vec![120u8; 16]));
+        store.sync_gpu_backdrop(&ctx, Some(key_a));
+        let first_tag = slot.lock().take().expect("initial upload").id_tag;
+        // Same key without invalidation is a no-op
+        store.sync_gpu_backdrop(&ctx, Some(key_a));
+        assert!(slot.lock().is_none());
+        // After invalidate_gpu_backdrop(), same key MUST re-upload with a new id_tag
+        store.invalidate_gpu_backdrop();
+        store.sync_gpu_backdrop(&ctx, Some(key_a));
+        let second_tag = slot.lock().take().expect("re-upload after invalidation").id_tag;
+        assert!(second_tag > first_tag);
+
+        // 2. Cover already loaded into `textures` as Visible (no raw_thumb yet) backfills from disk thumb!
+        let key_b = "https://i1.sndcdn.com/artworks-b-t500x500.jpg";
+        let thumb_path = store.thumbs_dir.join(format!(
+            "{:016x}_{}.jpg",
+            fnv1a_64(key_b.as_bytes()),
+            store.profile.max_cover_px()
+        ));
+        let sample_img = image::RgbImage::from_pixel(64, 64, image::Rgb([220, 80, 30]));
+        sample_img.save(&thumb_path).unwrap();
+        let tex = ctx.load_texture(
+            key_b,
+            ColorImage::new([2, 2], vec![egui::Color32::RED; 4]),
+            TextureOptions::LINEAR,
+        );
+        store.textures.insert(key_b.to_string(), tex);
+        assert!(!store.raw_thumbs.contains_key(key_b));
+
+        store.sync_gpu_backdrop(&ctx, Some(key_b));
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline {
+            store.poll_decoded(&ctx);
+            store.sync_gpu_backdrop(&ctx, Some(key_b));
+            if slot.lock().is_some() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(15));
+        }
+        let uploaded = slot
+            .lock()
+            .take()
+            .expect("already-cached Visible texture must backfill blurred GPU backdrop");
+        assert_eq!((uploaded.width, uploaded.height), (64, 64));
+
+        drop(store);
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

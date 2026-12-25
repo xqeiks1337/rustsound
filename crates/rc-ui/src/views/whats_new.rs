@@ -11,6 +11,16 @@ pub const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 pub const WHATS_NEW_ITEMS: &[(Icon, &str, &str)] = &[
     (
+        Icon::Sparkles,
+        "Rustsound 1.2.3 · Плавный запуск, иконка, обои и виджеты",
+        "Компактное стартовое окно по центру (460×300) сначала подгружает миксы, ленту и лайки (до 5 сек.), а затем плавно раскрывается в полное окно по центру экрана. Повышена чёткость логотипа Rustsound в шапке, сплеше, трее, панели задач и установщике. Исправлены залипающие встроенные обои и матовое стекло Acrylic, добавлен сброс в 1 клик «Без обоев / Чистый фон», исправлены виджеты рабочего стола и добавлена кнопка поддержки разработчика (ЮMoney) внизу настроек.",
+    ),
+    (
+        Icon::Shield,
+        "Rustsound 1.2.2 · Вход, лайки и одно окно",
+        "Плеер теперь всегда внутри главного окна. Музыка не заикается, когда открываешь тяжёлые программы. Вход работает в любом браузере на Chromium или Firefox и запоминается. Если SoundCloud просит проверку при лайке, открывается окно с треком: нажми лайк там, и программа его увидит. Добавлен режим WS-прокси, убран прогресс на значке в панели задач.",
+    ),
+    (
         Icon::Flame,
         "Rustsound 1.2.1 · Рилсы",
         "Листай колёсиком или стрелками. Новые рекомендации подгружаются заранее. Обновление сохраняет список недавних треков, чтобы они не вернулись в следующую подборку.",
@@ -52,8 +62,8 @@ pub const WHATS_NEW_ITEMS: &[(Icon, &str, &str)] = &[
     ),
     (
         Icon::Lyrics,
-        "Караоке Apple Music Sing и быстрый Whisper",
-        "Плавная 60 FPS волна по словам, стильные бейджи секций (Интро / Куплет / Припев / Бридж / Аутро), живой прогресс скачивания и отмены Whisper, кэш движка и выбор модели Base / Small.",
+        "Ручная синхронизация текста",
+        "Расставляйте таймкоды строк и слов, импортируйте и экспортируйте LRC.",
     ),
     (
         Icon::HeartFilled,
@@ -174,36 +184,42 @@ pub fn render_whats_new_modal(ctx: &Context, open: &mut bool) -> bool {
                         .max_height(max_list_h)
                         .auto_shrink([false, true])
                         .show(ui, |ui| {
+                            let row_w = (card_w - 18.0).max(200.0);
                             for (i, (ic, title, desc)) in WHATS_NEW_ITEMS.iter().enumerate() {
-                                ui.horizontal_top(|ui| {
-                                    let (box_r, _) =
-                                        ui.allocate_exact_size(Vec2::splat(30.0), Sense::hover());
-                                    ui.painter().rect_filled(
-                                        box_r,
-                                        CornerRadius::same(9),
-                                        Color32::from_rgba_unmultiplied(255, 255, 255, 12),
-                                    );
-                                    draw_icon(
-                                        ui.painter(),
-                                        box_r.shrink(7.0),
-                                        *ic,
-                                        Color32::from_rgb(232, 236, 244),
-                                    );
-                                    ui.add_space(8.0);
-                                    ui.vertical(|ui| {
-                                        ui.label(txt_semi(*title, 13.0, Color32::WHITE));
-                                        ui.add_space(1.0);
-                                        ui.label(txt_reg(
-                                            *desc,
-                                            11.5,
-                                            Color32::from_rgb(152, 158, 174),
-                                        ));
-                                    });
-                                });
+                                ui.allocate_ui_with_layout(
+                                    Vec2::new(row_w, 0.0),
+                                    Layout::left_to_right(Align::Min),
+                                    |ui| {
+                                        let (box_r, _) =
+                                            ui.allocate_exact_size(Vec2::splat(30.0), Sense::hover());
+                                        ui.painter().rect_filled(
+                                            box_r,
+                                            CornerRadius::same(9),
+                                            Color32::from_rgba_unmultiplied(255, 255, 255, 12),
+                                        );
+                                        draw_icon(
+                                            ui.painter(),
+                                            box_r.shrink(7.0),
+                                            *ic,
+                                            Color32::from_rgb(232, 236, 244),
+                                        );
+                                        ui.add_space(8.0);
+                                        ui.vertical(|ui| {
+                                            ui.set_max_width((row_w - 46.0).max(140.0));
+                                            ui.label(txt_semi(*title, 13.0, Color32::WHITE));
+                                            ui.add_space(1.0);
+                                            ui.label(txt_reg(
+                                                *desc,
+                                                11.5,
+                                                Color32::from_rgb(152, 158, 174),
+                                            ));
+                                        });
+                                    },
+                                );
                                 if i + 1 < WHATS_NEW_ITEMS.len() {
                                     ui.add_space(8.0);
                                     let (sr, _) = ui.allocate_exact_size(
-                                        Vec2::new(card_w - 8.0, 1.0),
+                                        Vec2::new(row_w, 1.0),
                                         Sense::hover(),
                                     );
                                     ui.painter().rect_filled(

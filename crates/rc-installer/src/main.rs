@@ -18,7 +18,8 @@ use win_install::{
 };
 
 include!(concat!(env!("OUT_DIR"), "/payload_meta.rs"));
-const PAYLOAD_BYTES: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/payload.bin"));
+// A `const` would put a separate copy of the app into Setup for each place that uses it.
+static PAYLOAD_BYTES: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/payload.bin"));
 const LOGO_PNG: &[u8] = include_bytes!("../../rc-ui/assets/logo_hd.png");
 
 const WIN_W: f32 = 500.0;

@@ -57,26 +57,27 @@ pub(super) fn render_network_card(
             ));
 
             ui.add_space(12.0);
+            let mut mode_pick = hub.net_draft.mode;
+            if segmented_bar_wrapped(
+                ui,
+                &mut mode_pick,
+                &[
+                    (NetMode::AutoAntiBlock, &tr("net.mode_auto")),
+                    (NetMode::UpstreamProxy, &tr("net.mode_proxy")),
+                    (NetMode::WsProxy, "WS Proxy"),
+                    (NetMode::Direct, &tr("net.mode_direct")),
+                ],
+                seg_bg,
+                seg_act,
+                text_secondary,
+                text_primary,
+                8.0,
+            ) && hub.net_draft.set_mode(mode_pick, &saved_cfg)
+            {
+                should_apply = true;
+            }
+            ui.add_space(8.0);
             ui.horizontal_wrapped(|ui| {
-                let mut mode_pick = hub.net_draft.mode;
-                if segmented_bar(
-                    ui,
-                    &mut mode_pick,
-                    &[
-                        (NetMode::AutoAntiBlock, &tr("net.mode_auto")),
-                        (NetMode::UpstreamProxy, &tr("net.mode_proxy")),
-                        (NetMode::Direct, &tr("net.mode_direct")),
-                    ],
-                    seg_bg,
-                    seg_act,
-                    text_secondary,
-                    text_primary,
-                    8.0,
-                ) && hub.net_draft.set_mode(mode_pick, &saved_cfg)
-                {
-                    should_apply = true;
-                }
-                ui.add_space(8.0);
                 let diag_lbl = if hub.diag_running {
                     tr("net.diag_running")
                 } else {
@@ -158,30 +159,33 @@ pub(super) fn render_network_card(
                     should_apply = true;
                 }
                 ui.add_space(8.0);
-                ui.horizontal_wrapped(|ui| {
-                    ui.label(txt_reg(tr("net.strategy"), 12.5, text_secondary));
-                    if segmented_bar(
-                        ui,
-                        &mut hub.net_draft.desync,
-                        &[
-                            (DesyncStrategy::Auto, "Auto"),
-                            (DesyncStrategy::TlsSniMultiRecord, "SNI Multi"),
-                            (DesyncStrategy::TlsRecordSplit, "TLS Split"),
-                            (DesyncStrategy::TlsRecordMicro, "TLS Micro"),
-                            (DesyncStrategy::SplitSni, "TCP SNI"),
-                            (DesyncStrategy::Split1Byte, "1-Byte"),
-                            (DesyncStrategy::Disabled, "Off"),
-                        ],
-                        seg_bg,
-                        seg_act,
-                        text_secondary,
-                        text_primary,
-                        7.0,
-                    ) {
-                        hub.net_draft.mark_dirty();
-                        should_apply = true;
-                    }
-                });
+                ui.label(txt_reg(tr("net.strategy"), 12.5, text_secondary));
+                ui.add_space(4.0);
+                if segmented_bar_wrapped(
+                    ui,
+                    &mut hub.net_draft.desync,
+                    &[
+                        (DesyncStrategy::Auto, "Auto"),
+                        (DesyncStrategy::TlsKeyShareSplit, "KeyShare"),
+                        (DesyncStrategy::TlsSni1ByteRecord, "SNI 1-Byte"),
+                        (DesyncStrategy::TlsHeaderSplitSni, "Header+SNI"),
+                        (DesyncStrategy::TlsSniMultiRecord, "SNI Multi"),
+                        (DesyncStrategy::MicroChunks(2), "SNI Micro"),
+                        (DesyncStrategy::TlsRecordSplit, "TLS Split"),
+                        (DesyncStrategy::TlsRecordMicro, "TLS Micro"),
+                        (DesyncStrategy::SplitSni, "TCP SNI"),
+                        (DesyncStrategy::Split1Byte, "1-Byte"),
+                        (DesyncStrategy::Disabled, "Off"),
+                    ],
+                    seg_bg,
+                    seg_act,
+                    text_secondary,
+                    text_primary,
+                    7.0,
+                ) {
+                    hub.net_draft.mark_dirty();
+                    should_apply = true;
+                }
             }
 
             // Network Doctor visual summary panel (DoH, API, CloudFront CDN, Website, Strategy & CF Edge ping)
@@ -497,6 +501,77 @@ pub(super) fn render_network_card(
                         }
                     });
             });
+
+            ui.add_space(8.0);
+            ui.columns(2, |cols| {
+                cols[0].label(txt_reg(
+                    "MTProto работает только с Telegram. Для SoundCloud используй HTTP/SOCKS5 или совместимый WS-прокси.",
+                    11.5, text_secondary,
+                ));
+                // WS proxy field
+                cols[1].label(txt_reg(
+                    if hub.net_draft.mode == NetMode::WsProxy {
+                        "WebSocket прокси (обязательно для режима «WS Proxy»)"
+                    } else {
+                        "WebSocket прокси (wss:// туннель через CDN)"
+                    },
+                    11.5,
+                    text_secondary,
+                ));
+                cols[1].add_space(4.0);
+                Frame::new()
+                    .fill(seg_bg)
+                    .corner_radius(CornerRadius::same(6))
+                    .inner_margin(Margin::symmetric(10, 7))
+                    .show(&mut cols[1], |ui| {
+                        let r = ui.add(
+                            TextEdit::singleline(&mut hub.net_draft.ws_proxy)
+                                .char_limit(4096)
+                                .frame(Frame::NONE)
+                                .font(font_regular(12.5))
+                                .hint_text("wss://tunnel.example.com/proxy")
+                                .desired_width(ui.available_width()),
+                        );
+                        if r.changed() {
+                            hub.net_draft.mark_dirty();
+                        }
+                        if r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                            commit_net_draft = true;
+                        }
+                    });
+            });
+
+            ui.add_space(8.0);
+            ui.label(txt_reg(
+                loc(
+                    "Custom DoH URL (optional, HTTPS dns-json endpoint)",
+                    "Свой DoH URL (необязательно, HTTPS dns-json)",
+                ),
+                11.5,
+                text_secondary,
+            ));
+            ui.add_space(4.0);
+            Frame::new()
+                .fill(seg_bg)
+                .corner_radius(CornerRadius::same(6))
+                .inner_margin(Margin::symmetric(10, 7))
+                .show(ui, |ui| {
+                    let r = ui.add(
+                        TextEdit::singleline(&mut hub.net_draft.custom_doh_url)
+                            .char_limit(1024)
+                            .frame(Frame::NONE)
+                            .font(font_regular(12.5))
+                            .hint_text("https://unfiltered.adguard-dns.com/resolve")
+                            .desired_width(ui.available_width()),
+                    );
+                    if r.changed() {
+                        hub.net_draft.mark_dirty();
+                    }
+                    if r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                        commit_net_draft = true;
+                    }
+                });
+
             ui.add_space(6.0);
             let can_apply = hub.net_draft.can_apply(&saved_cfg, hub.net_config_saving);
             ui.horizontal_wrapped(|ui| {

@@ -1,18 +1,22 @@
-pub mod api;
-pub mod auth;
 pub mod dpapi;
 pub mod import;
+pub mod ipc;
+#[cfg(target_os = "linux")]
+pub mod linux_secrets;
 pub mod lyrics;
 pub mod models;
-pub mod oauth;
 pub mod portable_lists;
+pub mod sc_api;
+pub mod sc_auth;
 pub mod stats;
 pub mod storage;
 pub mod tagging;
 pub mod updater;
 
-pub use api::{MutationOutcome, SessionVerifyError, SoundCloudApi};
-pub use auth::parse_oauth_token_input;
+pub use sc_api::{ApiError, ApiOp, MutationOutcome, SessionVerifyError, SoundCloudApi};
+pub use sc_auth::{
+    AuthError, BrowserChoice, ChallengeOutcome, LoginStage, parse_oauth_token_input,
+};
 pub use import::{
     ExternalPlatform, PlaylistImportReport, detect_platform, import_external_playlist,
     parse_external_playlist_html,
@@ -42,7 +46,8 @@ pub use storage::{
 };
 pub use tagging::{encode_ringtone_wav, inject_ogg_opus_tags};
 pub use updater::{
-    UpdateConfig, UpdateManifest, check_for_update, download_and_launch_update, is_newer_version,
-    mark_startup_ok, release_manifest_url, updates_configured,
+    UpdateApplyResult, UpdateConfig, UpdateManifest, check_for_update, download_and_launch_update,
+    is_newer_version, mark_startup_ok, release_manifest_url, updates_configured,
 };
-pub mod ipc;
+#[cfg(target_os = "linux")]
+pub use updater::download_and_apply_linux_update;

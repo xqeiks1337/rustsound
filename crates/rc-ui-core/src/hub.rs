@@ -1,10 +1,9 @@
 use crate::i18n::loc;
 use crate::net_draft::NetConfigDraft;
 use crate::prefs::{
-    AppPrefs, FeedDurationFilter, LibraryTab, NavPage, TrackSortMode, WhisperUiProgress,
+    AppPrefs, FeedDurationFilter, LibraryTab, NavPage, TrackSortMode,
 };
 use crate::{UiWakeSlot, wake_ui};
-use parking_lot::Mutex;
 use rc_audio::AudioEngine;
 use rc_core::{
     ArtistPage, FeedItem, FileOperationReport, HomeShelf, LocalPlaylist, OfflineTrackEntry, Paged,
@@ -73,13 +72,14 @@ impl<T> CoreTx<T> {
 }
 
 enum CoreMsg {
-    BrowserLoginStage(u64, rc_core::auth::BrowserLoginStage),
+    BrowserLoginStage(u64, rc_core::LoginStage),
     SessionVerified(u64, Result<UserProfile, rc_core::SessionVerifyError>),
     LoginResult(u64, u64, Result<UserProfile, String>),
     BrowserLaunchFailed,
     HomeLoaded(Result<Vec<HomeShelf>, String>),
     StreamLoaded(bool, Result<Paged<FeedItem>, String>),
     LikesLoaded(bool, Result<Paged<Track>, String>),
+    LikeIdsHydrated(u64, HashSet<u64>, bool),
     PlaylistsLoaded(Result<Vec<Playlist>, String>),
     HistoryLoaded(Result<Vec<Track>, String>),
     SearchLoaded(String, Result<SearchResults, String>),
@@ -131,7 +131,7 @@ pub struct CoreHub {
     // Auth domain
     pub auth: AuthPhase,
     pub browser_signin_opened: bool,
-    pub browser_login_stage: Option<rc_core::auth::BrowserLoginStage>,
+    pub browser_login_stage: Option<rc_core::LoginStage>,
     pub token_input: String,
     pub show_login_net_panel: bool,
     pub show_auth_diagnostics: bool,
@@ -219,7 +219,6 @@ pub struct CoreHub {
     pub current_lyrics: Option<TrackLyrics>,
     pub lyrics_loading: bool,
     lyrics_fetch_id: u64,
-    pub lyrics_whisper_progress: Arc<Mutex<Option<WhisperUiProgress>>>,
 
     // Import domain
     pub import_playlist_url: String,
@@ -234,6 +233,7 @@ pub struct CoreHub {
     pub loading_home: bool,
     pub loading_stream: bool,
     pub loading_likes: bool,
+    loading_like_ids: bool,
     pub loading_playlists: bool,
     pub loading_history: bool,
     pub loading_search: bool,
@@ -390,7 +390,6 @@ impl CoreHub {
             current_lyrics: None,
             lyrics_loading: false,
             lyrics_fetch_id: 0,
-            lyrics_whisper_progress: Arc::new(Mutex::new(None)),
             import_playlist_url: String::new(),
             import_running: false,
             import_error: None,
@@ -401,6 +400,7 @@ impl CoreHub {
             loading_home: false,
             loading_stream: false,
             loading_likes: false,
+            loading_like_ids: false,
             loading_playlists: false,
             loading_history: false,
             loading_search: false,
@@ -522,13 +522,14 @@ impl CoreHub {
             CoreMsg::SessionVerified(_, Ok(prof)) => {
                 self.pending_session_reverify_at = Some(
                     Instant::now()
-                        + Duration::from_secs(if self.api.has_refresh_session() { 60 } else { 600 }),
+                        + Duration::from_secs(600),
                 );
                 self.session_reverify_attempts = 0;
                 self.session_unauthorized_attempts = 0;
                 let need_load = self.home_shelves.is_empty();
                 self.auth = AuthPhase::Authenticated(prof);
                 self.refresh_account_ids();
+                self.load_like_ids();
                 if need_load {
                     self.refresh_initial_library();
                 }
@@ -657,6 +658,27 @@ impl CoreHub {
                     }
                     Err(err) => self.push_toast(format!("Не удалось загрузить лайки: {err}")),
                 }
+            }
+            CoreMsg::LikeIdsHydrated(account_id, ids, complete) => {
+                self.loading_like_ids = false;
+                if self.api.current_profile().map(|p| p.id) != Some(account_id) {
+                    return;
+                }
+                if complete {
+                    self.liked_ids.retain(|id| {
+                        ids.contains(id) || self.social_pending.contains(&(SocialKind::Like, *id))
+                    });
+                }
+                self.liked_ids.extend(ids.iter().copied());
+                let storage = self.api.storage();
+                let snapshot: Vec<u64> = self.liked_ids.iter().copied().collect();
+                self.rt.spawn_blocking(move || {
+                    let _ = if complete {
+                        storage.replace_social_ids(account_id, SocialKind::Like, &snapshot)
+                    } else {
+                        storage.merge_social_ids(account_id, SocialKind::Like, &snapshot)
+                    };
+                });
             }
             CoreMsg::PlaylistsLoaded(res) => {
                 self.loading_playlists = false;
@@ -1014,7 +1036,9 @@ impl CoreHub {
         self.login_attempt_id = self.login_attempt_id.wrapping_add(1);
         let attempt = self.login_attempt_id;
         self.browser_signin_opened = true;
-        self.browser_login_stage = Some(rc_core::auth::BrowserLoginStage::LaunchingBrowser);
+        self.browser_login_stage = Some(rc_core::LoginStage::LaunchingBrowser(
+            "браузер по умолчанию".to_string(),
+        ));
         self.auth = AuthPhase::SigningIn;
         let api = self.api.clone();
         let inbox = self.inbox.clone();
@@ -1022,7 +1046,7 @@ impl CoreHub {
         let gen_id = api.session_generation();
         let task = self.rt.spawn(async move {
             let result = api
-                .login_via_browser_with_stage(move |stage| {
+                .login_via_browser_with_stage(None, None, move |stage| {
                     st_inbox.send(CoreMsg::BrowserLoginStage(attempt, stage));
                 })
                 .await
@@ -1043,7 +1067,7 @@ impl CoreHub {
         self.auth = AuthPhase::Required { error: None };
         let inbox = self.inbox.clone();
         self.rt.spawn_blocking(move || {
-            if !rc_core::auth::open_in_default_browser(rc_core::auth::SOUNDCLOUD_SIGNIN_URL) {
+            if !rc_core::sc_auth::open_in_default_browser(rc_core::sc_auth::SOUNDCLOUD_SIGNIN_URL) {
                 inbox.send(CoreMsg::BrowserLaunchFailed);
             }
         });
@@ -1122,6 +1146,7 @@ impl CoreHub {
         self.reposted_ids.clear();
         self.social_pending.clear();
         self.last_failed_like = None;
+        self.loading_like_ids = false;
         self.nav_back.clear();
         self.nav_forward.clear();
         self.current_track_detail = None;
@@ -1404,7 +1429,31 @@ impl CoreHub {
         self.load_home();
         self.load_stream();
         self.load_likes();
+        self.load_like_ids();
         self.load_playlists();
+    }
+
+    pub fn load_like_ids(&mut self) {
+        let Some(prof) = self.api.current_profile() else {
+            return;
+        };
+        if self.loading_like_ids || prof.id == 0 {
+            return;
+        }
+        self.loading_like_ids = true;
+        let api = self.api.clone();
+        let inbox = self.inbox.clone();
+        let uid = prof.id;
+        self.rt.spawn(async move {
+            match api.get_my_track_like_ids(uid).await {
+                Ok(Some((ids, complete))) => {
+                    inbox.send(CoreMsg::LikeIdsHydrated(uid, ids, complete));
+                }
+                _ => {
+                    inbox.send(CoreMsg::LikeIdsHydrated(uid, HashSet::new(), false));
+                }
+            }
+        });
     }
 
     pub fn load_home(&mut self) {
@@ -2000,12 +2049,15 @@ mod tests {
             .enable_all()
             .build()
             .unwrap();
+        // Tests start in parallel, so the time alone does not make the folder name unique.
+        static NEXT_ID: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let id = NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let tick = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
             .as_nanos();
         let root = std::env::temp_dir().join(format!(
-            "rustsound-corehub-test-{}-{tick}",
+            "rustsound-corehub-test-{}-{tick}-{id}",
             std::process::id()
         ));
         std::fs::create_dir(&root).unwrap();

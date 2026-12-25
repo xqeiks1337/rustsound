@@ -331,7 +331,12 @@ fn build_static_entries(theme: &UiThemeState) -> Vec<PaletteEntry> {
             cmd: PaletteCommand::ToggleMiniPlayer,
         },
         PaletteEntry {
-            title: "Профиль: Classic (60 FPS, DX12)".to_string(),
+            title: if cfg!(target_os = "windows") {
+                "Профиль: Classic (60 FPS, DX12)"
+            } else {
+                "Профиль: Classic (60 FPS, GPU)"
+            }
+            .to_string(),
             category: "Произв.",
             cmd: PaletteCommand::SetProfile(PerformanceProfile::Classic),
         },

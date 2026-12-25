@@ -31,6 +31,8 @@ pub struct GlassGpuResources {
     bind_group_layout: wgpu::BindGroupLayout,
     uniform_buf: wgpu::Buffer,
     sampler: wgpu::Sampler,
+    backdrop_tex: wgpu::Texture,
+    backdrop_size: (u32, u32),
     bind_group: wgpu::BindGroup,
     current_tex_tag: u64,
     pending_upload: Arc<Mutex<Option<PendingBackdropUpload>>>,
@@ -133,7 +135,8 @@ impl GlassGpuResources {
         });
 
         let fallback_pixels = [[18u8, 22, 34, 255]; 4].concat();
-        let fallback_view = create_rgba_texture_view(device, queue, 2, 2, &fallback_pixels);
+        let (backdrop_tex, fallback_view) =
+            create_rgba_texture(device, queue, 2, 2, &fallback_pixels);
         let bind_group = create_glass_bind_group(
             device,
             &bind_group_layout,
@@ -151,6 +154,8 @@ impl GlassGpuResources {
                 bind_group_layout,
                 uniform_buf,
                 sampler,
+                backdrop_tex,
+                backdrop_size: (2, 2),
                 bind_group,
                 current_tex_tag: 0,
                 pending_upload,
@@ -158,13 +163,42 @@ impl GlassGpuResources {
     }
 }
 
-fn create_rgba_texture_view(
+fn write_rgba_texture(
+    queue: &wgpu::Queue,
+    tex: &wgpu::Texture,
+    width: u32,
+    height: u32,
+    rgba: &[u8],
+) {
+    let size = wgpu::Extent3d {
+        width: width.max(1),
+        height: height.max(1),
+        depth_or_array_layers: 1,
+    };
+    queue.write_texture(
+        wgpu::TexelCopyTextureInfo {
+            texture: tex,
+            mip_level: 0,
+            origin: wgpu::Origin3d::ZERO,
+            aspect: wgpu::TextureAspect::All,
+        },
+        rgba,
+        wgpu::TexelCopyBufferLayout {
+            offset: 0,
+            bytes_per_row: Some(4 * width.max(1)),
+            rows_per_image: Some(height.max(1)),
+        },
+        size,
+    );
+}
+
+fn create_rgba_texture(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
     width: u32,
     height: u32,
     rgba: &[u8],
-) -> wgpu::TextureView {
+) -> (wgpu::Texture, wgpu::TextureView) {
     let size = wgpu::Extent3d {
         width: width.max(1),
         height: height.max(1),
@@ -180,22 +214,9 @@ fn create_rgba_texture_view(
         usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
         view_formats: &[],
     });
-    queue.write_texture(
-        wgpu::TexelCopyTextureInfo {
-            texture: &tex,
-            mip_level: 0,
-            origin: wgpu::Origin3d::ZERO,
-            aspect: wgpu::TextureAspect::All,
-        },
-        rgba,
-        wgpu::TexelCopyBufferLayout {
-            offset: 0,
-            bytes_per_row: Some(4 * width.max(1)),
-            rows_per_image: Some(height.max(1)),
-        },
-        size,
-    );
-    tex.create_view(&wgpu::TextureViewDescriptor::default())
+    write_rgba_texture(queue, &tex, width, height, rgba);
+    let view = tex.create_view(&wgpu::TextureViewDescriptor::default());
+    (tex, view)
 }
 
 fn create_glass_bind_group(
@@ -247,14 +268,21 @@ impl egui_wgpu::CallbackTrait for GlassBackdropCallback {
             && up.id_tag != res.current_tex_tag
             && up.rgba.len() == (up.width * up.height * 4) as usize
         {
-            let view = create_rgba_texture_view(device, queue, up.width, up.height, &up.rgba);
-            res.bind_group = create_glass_bind_group(
-                device,
-                &res.bind_group_layout,
-                &res.uniform_buf,
-                &view,
-                &res.sampler,
-            );
+            if res.backdrop_size == (up.width, up.height) {
+                write_rgba_texture(queue, &res.backdrop_tex, up.width, up.height, &up.rgba);
+            } else {
+                let (tex, view) =
+                    create_rgba_texture(device, queue, up.width, up.height, &up.rgba);
+                res.bind_group = create_glass_bind_group(
+                    device,
+                    &res.bind_group_layout,
+                    &res.uniform_buf,
+                    &view,
+                    &res.sampler,
+                );
+                res.backdrop_tex = tex;
+                res.backdrop_size = (up.width, up.height);
+            }
             res.current_tex_tag = up.id_tag;
         }
 

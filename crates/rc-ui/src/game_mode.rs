@@ -781,8 +781,14 @@ impl GameModeController {
         self.config.auto_detect_fullscreen && self.auto_fullscreen_detected
     }
 
+    fn should_lower_process_priority(&self, audio_active: bool) -> bool {
+        !audio_active
+            && (self.is_active() || self.is_battery_saver_active())
+            && self.config.low_priority_eco_qos
+    }
+
     /// Call once per frame: throttles OS fullscreen check to every 2s, battery check to 10s, and syncs CPU priority.
-    pub fn tick(&mut self, our_app_focused: bool) -> bool {
+    pub fn tick(&mut self, our_app_focused: bool, audio_active: bool) -> bool {
         if let Some(probe) = &self.probe {
             match probe.try_recv() {
                 Ok((fullscreen, battery)) => {
@@ -824,8 +830,9 @@ impl GameModeController {
         }
 
         let active = self.is_active();
-        let want_low_prio =
-            (active || self.is_battery_saver_active()) && self.config.low_priority_eco_qos;
+        // EcoQoS on the whole process also throttles decoding/network and the
+        // audio callback. A maximized foreground app must only reduce UI work.
+        let want_low_prio = self.should_lower_process_priority(audio_active);
         if want_low_prio != self.applied_low_prio {
             apply_windows_eco_priority(want_low_prio);
             self.applied_low_prio = want_low_prio;
@@ -837,21 +844,57 @@ impl GameModeController {
 #[cfg(target_os = "windows")]
 fn detect_fullscreen_game_active() -> bool {
     use windows_sys::Win32::UI::Shell::{
-        QUNS_BUSY, QUNS_PRESENTATION_MODE, QUNS_RUNNING_D3D_FULL_SCREEN,
-        SHQueryUserNotificationState,
+        QUNS_PRESENTATION_MODE, QUNS_RUNNING_D3D_FULL_SCREEN, SHQueryUserNotificationState,
     };
     let mut state: i32 = 0;
     let hr = unsafe { SHQueryUserNotificationState(&mut state) };
     if hr == 0 {
-        state == QUNS_RUNNING_D3D_FULL_SCREEN
-            || state == QUNS_BUSY
-            || state == QUNS_PRESENTATION_MODE
+        state == QUNS_RUNNING_D3D_FULL_SCREEN || state == QUNS_PRESENTATION_MODE
     } else {
         false
     }
 }
 
-#[cfg(not(target_os = "windows"))]
+#[cfg(target_os = "linux")]
+fn detect_fullscreen_game_active() -> bool {
+    use x11rb::connection::Connection;
+    use x11rb::protocol::xproto::{AtomEnum, ConnectionExt};
+    let Ok((conn, screen_num)) = x11rb::rust_connection::RustConnection::connect(None) else {
+        return false;
+    };
+    let Some(screen) = conn.setup().roots.get(screen_num) else {
+        return false;
+    };
+    let (Ok(active_a), Ok(state_a), Ok(fs_a)) = (
+        conn.intern_atom(false, b"_NET_ACTIVE_WINDOW"),
+        conn.intern_atom(false, b"_NET_WM_STATE"),
+        conn.intern_atom(false, b"_NET_WM_STATE_FULLSCREEN"),
+    ) else {
+        return false;
+    };
+    let (Ok(active_r), Ok(state_r), Ok(fs_r)) = (active_a.reply(), state_a.reply(), fs_a.reply())
+    else {
+        return false;
+    };
+    let Some(active_win) = conn
+        .get_property(false, screen.root, active_r.atom, AtomEnum::WINDOW, 0, 1)
+        .ok()
+        .and_then(|c| c.reply().ok())
+        .and_then(|r| r.value32().and_then(|mut it| it.next()))
+    else {
+        return false;
+    };
+    if active_win == 0 {
+        return false;
+    }
+    conn.get_property(false, active_win, state_r.atom, AtomEnum::ATOM, 0, 32)
+        .ok()
+        .and_then(|c| c.reply().ok())
+        .and_then(|r| r.value32().map(|mut it| it.any(|a| a == fs_r.atom)))
+        .unwrap_or(false)
+}
+
+#[cfg(not(any(target_os = "windows", target_os = "linux")))]
 fn detect_fullscreen_game_active() -> bool {
     false
 }
@@ -892,7 +935,14 @@ fn apply_windows_eco_priority(low_power: bool) {
     }
 }
 
-#[cfg(not(target_os = "windows"))]
+#[cfg(target_os = "linux")]
+fn apply_windows_eco_priority(low_power: bool) {
+    unsafe {
+        let _ = libc::setpriority(libc::PRIO_PROCESS, 0, if low_power { 10 } else { 0 });
+    }
+}
+
+#[cfg(not(any(target_os = "windows", target_os = "linux")))]
 fn apply_windows_eco_priority(_low_power: bool) {}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -972,12 +1022,26 @@ const WM_RELOAD_HOTKEYS: u32 = 0x0400 + 77; // WM_USER + 77
 pub struct GlobalHotkeysHandle {
     shared_cfg: Arc<Mutex<GlobalHotkeysConfig>>,
     paused: Arc<AtomicBool>,
+    stopped: Arc<AtomicBool>,
     failed_actions: Arc<Mutex<Vec<GlobalHotkeyAction>>>,
+    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
     thread_id: Arc<AtomicU32>,
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    reload_gen: Arc<AtomicU32>,
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    cfg_gen: Arc<AtomicU32>,
+}
+
+impl Drop for GlobalHotkeysHandle {
+    fn drop(&mut self) {
+        self.stopped.store(true, Ordering::Release);
+        self.notify_thread();
+    }
 }
 
 impl GlobalHotkeysHandle {
     fn notify_thread(&self) {
+        self.reload_gen.fetch_add(1, Ordering::AcqRel);
         #[cfg(target_os = "windows")]
         {
             let tid = self.thread_id.load(Ordering::Acquire);
@@ -996,6 +1060,7 @@ impl GlobalHotkeysHandle {
 
     pub fn reload(&self, cfg: GlobalHotkeysConfig) {
         *self.shared_cfg.lock() = cfg;
+        self.cfg_gen.fetch_add(1, Ordering::AcqRel);
         self.notify_thread();
     }
 
@@ -1021,13 +1086,19 @@ pub fn spawn_global_media_hotkeys(
     let (tx, rx) = mpsc::channel();
     let shared_cfg = Arc::new(Mutex::new(initial));
     let paused = Arc::new(AtomicBool::new(false));
+    let stopped = Arc::new(AtomicBool::new(false));
     let failed_actions = Arc::new(Mutex::new(Vec::new()));
     let thread_id = Arc::new(AtomicU32::new(0));
+    let reload_gen = Arc::new(AtomicU32::new(0));
+    let cfg_gen = Arc::new(AtomicU32::new(0));
     let handle = GlobalHotkeysHandle {
         shared_cfg: shared_cfg.clone(),
         paused: paused.clone(),
+        stopped: stopped.clone(),
         failed_actions: failed_actions.clone(),
         thread_id: thread_id.clone(),
+        reload_gen: reload_gen.clone(),
+        cfg_gen: cfg_gen.clone(),
     };
 
     #[cfg(target_os = "windows")]
@@ -1111,12 +1182,810 @@ pub fn spawn_global_media_hotkeys(
                 }
             });
     }
+    #[cfg(target_os = "linux")]
+    {
+        let _ = std::thread::Builder::new()
+            .name("rc-global-hotkeys-linux".to_string())
+            .spawn(move || {
+                linux_hotkeys::run_loop(
+                    shared_cfg,
+                    paused,
+                    stopped,
+                    failed_actions,
+                    reload_gen,
+                    cfg_gen,
+                    tx,
+                );
+            });
+    }
     let _ = tx;
     (rx, handle)
 }
 
+#[cfg(target_os = "linux")]
+mod linux_hotkeys {
+    use super::{ALL_HOTKEY_ACTIONS, GlobalHotkeyAction, GlobalHotkeysConfig, HotkeyBinding};
+    use parking_lot::Mutex;
+    use std::collections::HashMap;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+    use std::sync::mpsc;
+    use std::time::Duration;
+    use x11rb::connection::Connection;
+    use x11rb::protocol::Event;
+    use x11rb::protocol::xproto::{ConnectionExt, GrabMode, ModMask};
+    use x11rb::rust_connection::RustConnection;
+
+    const MOD_CTRL: u16 = 0x0004; // ModMask::CONTROL
+    const MOD_ALT: u16 = 0x0008; // ModMask::M1
+    const MOD_SHIFT: u16 = 0x0001; // ModMask::SHIFT
+    const MOD_CAPS: u16 = 0x0002; // ModMask::LOCK
+    const MOD_NUM: u16 = 0x0010; // ModMask::M2
+
+    pub fn vk_to_x11_keysym(vk: u32) -> Option<u32> {
+        Some(match vk {
+            0x09 => 0xFF09, // Tab
+            0x0D => 0xFF0D, // Return
+            0x13 => 0xFF13, // Pause
+            0x20 => 0x0020, // space
+            0x21 => 0xFF55, // Page_Up
+            0x22 => 0xFF56, // Page_Down
+            0x23 => 0xFF57, // End
+            0x24 => 0xFF50, // Home
+            0x25 => 0xFF51, // Left
+            0x26 => 0xFF52, // Up
+            0x27 => 0xFF53, // Right
+            0x28 => 0xFF54, // Down
+            0x2D => 0xFF63, // Insert
+            0x2E => 0xFFFF, // Delete
+            0x30..=0x39 => vk,
+            0x41..=0x5A => vk + 0x20, // ASCII lowercase keysym
+            0x60..=0x69 => 0xFFB0 + (vk - 0x60), // KP_0..KP_9
+            0x6A => 0xFFAA, // KP_Multiply
+            0x6B => 0xFFAB, // KP_Add
+            0x6D => 0xFFAD, // KP_Subtract
+            0x6E => 0xFFAE, // KP_Decimal
+            0x6F => 0xFFAF, // KP_Divide
+            0x70..=0x87 => 0xFFBE + (vk - 0x70), // F1..F24
+            0xAD => 0x1008_FF12, // XF86AudioMute
+            0xAE => 0x1008_FF11, // XF86AudioLowerVolume
+            0xAF => 0x1008_FF13, // XF86AudioRaiseVolume
+            0xB0 => 0x1008_FF17, // XF86AudioNext
+            0xB1 => 0x1008_FF16, // XF86AudioPrev
+            0xB2 => 0x1008_FF15, // XF86AudioStop
+            0xB3 => 0x1008_FF14, // XF86AudioPlay
+            0xBA => 0x003B,      // semicolon
+            0xBB => 0x003D,      // equal
+            0xBC => 0x002C,      // comma
+            0xBD => 0x002D,      // minus
+            0xBE => 0x002E,      // period
+            0xBF => 0x002F,      // slash
+            0xC0 => 0x0060,      // grave
+            0xDB => 0x005B,      // bracketleft
+            0xDC => 0x005C,      // backslash
+            0xDD => 0x005D,      // bracketright
+            0xDE => 0x0027,      // apostrophe
+            _ => return None,
+        })
+    }
+
+    pub fn action_id(action: GlobalHotkeyAction) -> &'static str {
+        match action {
+            GlobalHotkeyAction::PlayPause => "play_pause",
+            GlobalHotkeyAction::NextTrack => "next_track",
+            GlobalHotkeyAction::PrevTrack => "prev_track",
+            GlobalHotkeyAction::ToggleGameMode => "toggle_game_mode",
+            GlobalHotkeyAction::LikeCurrentTrack => "like_track",
+            GlobalHotkeyAction::VolumeUp => "volume_up",
+            GlobalHotkeyAction::VolumeDown => "volume_down",
+            GlobalHotkeyAction::ToggleWidgetsGhost => "toggle_widgets_ghost",
+            GlobalHotkeyAction::ToggleMiniPlayer => "toggle_mini_player",
+            GlobalHotkeyAction::CycleEqPreset => "cycle_eq_preset",
+            GlobalHotkeyAction::MuteToggle => "mute_toggle",
+            GlobalHotkeyAction::SeekForward => "seek_forward",
+            GlobalHotkeyAction::SeekBackward => "seek_backward",
+        }
+    }
+
+    pub fn action_from_id(id: &str) -> Option<GlobalHotkeyAction> {
+        match id {
+            "play_pause" => Some(GlobalHotkeyAction::PlayPause),
+            "next_track" => Some(GlobalHotkeyAction::NextTrack),
+            "prev_track" => Some(GlobalHotkeyAction::PrevTrack),
+            "toggle_game_mode" => Some(GlobalHotkeyAction::ToggleGameMode),
+            "like_track" => Some(GlobalHotkeyAction::LikeCurrentTrack),
+            "volume_up" => Some(GlobalHotkeyAction::VolumeUp),
+            "volume_down" => Some(GlobalHotkeyAction::VolumeDown),
+            "toggle_widgets_ghost" => Some(GlobalHotkeyAction::ToggleWidgetsGhost),
+            "toggle_mini_player" => Some(GlobalHotkeyAction::ToggleMiniPlayer),
+            "cycle_eq_preset" => Some(GlobalHotkeyAction::CycleEqPreset),
+            "mute_toggle" => Some(GlobalHotkeyAction::MuteToggle),
+            "seek_forward" => Some(GlobalHotkeyAction::SeekForward),
+            "seek_backward" => Some(GlobalHotkeyAction::SeekBackward),
+            _ => None,
+        }
+    }
+
+    fn action_description(action: GlobalHotkeyAction) -> &'static str {
+        match action {
+            GlobalHotkeyAction::PlayPause => "Play / Pause",
+            GlobalHotkeyAction::NextTrack => "Next Track",
+            GlobalHotkeyAction::PrevTrack => "Previous Track",
+            GlobalHotkeyAction::ToggleGameMode => "Toggle Game Mode",
+            GlobalHotkeyAction::LikeCurrentTrack => "Like Current Track",
+            GlobalHotkeyAction::VolumeUp => "Volume Up",
+            GlobalHotkeyAction::VolumeDown => "Volume Down",
+            GlobalHotkeyAction::ToggleWidgetsGhost => "Toggle Widgets Ghost Mode",
+            GlobalHotkeyAction::ToggleMiniPlayer => "Toggle Mini-Player",
+            GlobalHotkeyAction::CycleEqPreset => "Cycle EQ Preset",
+            GlobalHotkeyAction::MuteToggle => "Mute / Unmute",
+            GlobalHotkeyAction::SeekForward => "Seek Forward +10s",
+            GlobalHotkeyAction::SeekBackward => "Seek Backward -10s",
+        }
+    }
+
+    fn vk_to_xkb_key_name(vk: u32) -> Option<String> {
+        let name = match vk {
+            0x09 => "Tab",
+            0x0D => "Return",
+            0x13 => "Pause",
+            0x20 => "space",
+            0x21 => "Page_Up",
+            0x22 => "Page_Down",
+            0x23 => "End",
+            0x24 => "Home",
+            0x25 => "Left",
+            0x26 => "Up",
+            0x27 => "Right",
+            0x28 => "Down",
+            0x2D => "Insert",
+            0x2E => "Delete",
+            0x30..=0x39 => return Some((vk as u8 as char).to_string()),
+            0x41..=0x5A => return Some(((vk + 0x20) as u8 as char).to_string()),
+            0x60..=0x69 => return Some(format!("KP_{}", vk - 0x60)),
+            0x6A => "KP_Multiply",
+            0x6B => "KP_Add",
+            0x6D => "KP_Subtract",
+            0x6E => "KP_Decimal",
+            0x6F => "KP_Divide",
+            0x70..=0x87 => return Some(format!("F{}", vk - 0x70 + 1)),
+            0xAD => "XF86AudioMute",
+            0xAE => "XF86AudioLowerVolume",
+            0xAF => "XF86AudioRaiseVolume",
+            0xB0 => "XF86AudioNext",
+            0xB1 => "XF86AudioPrev",
+            0xB2 => "XF86AudioStop",
+            0xB3 => "XF86AudioPlay",
+            0xBA => "semicolon",
+            0xBB => "equal",
+            0xBC => "comma",
+            0xBD => "minus",
+            0xBE => "period",
+            0xBF => "slash",
+            0xC0 => "grave",
+            0xDB => "bracketleft",
+            0xDC => "backslash",
+            0xDD => "bracketright",
+            0xDE => "apostrophe",
+            _ => return None,
+        };
+        Some(name.to_string())
+    }
+
+    pub fn binding_to_portal_trigger(bind: HotkeyBinding) -> Option<String> {
+        if !bind.is_assigned() || !bind.is_safe_global() {
+            return None;
+        }
+        let key = vk_to_xkb_key_name(bind.vk)?;
+        let mut parts = Vec::with_capacity(4);
+        if bind.ctrl {
+            parts.push("CTRL".to_string());
+        }
+        if bind.alt {
+            parts.push("ALT".to_string());
+        }
+        if bind.shift {
+            parts.push("SHIFT".to_string());
+        }
+        parts.push(key);
+        Some(parts.join("+"))
+    }
+
+    enum PortalOutcome {
+        Closed,
+        Unavailable,
+    }
+
+    fn run_wayland_portal_loop(
+        shared_cfg: &Arc<Mutex<GlobalHotkeysConfig>>,
+        paused: &Arc<AtomicBool>,
+        stopped: &Arc<AtomicBool>,
+        failed_actions: &Arc<Mutex<Vec<GlobalHotkeyAction>>>,
+        cfg_gen: &Arc<AtomicU32>,
+        tx: &mpsc::Sender<GlobalHotkeyAction>,
+    ) -> PortalOutcome {
+        use futures_util::StreamExt;
+        use std::sync::atomic::AtomicU64;
+        use zbus::zvariant::{OwnedObjectPath, OwnedValue, Value};
+
+        const PORTAL_BUS: &str = "org.freedesktop.portal.Desktop";
+        const PORTAL_PATH: &str = "/org/freedesktop/portal/desktop";
+        const GS_IFACE: &str = "org.freedesktop.portal.GlobalShortcuts";
+        const REQ_IFACE: &str = "org.freedesktop.portal.Request";
+        const SESS_IFACE: &str = "org.freedesktop.portal.Session";
+
+        static REQ_SEQ: AtomicU64 = AtomicU64::new(1);
+
+        let Ok(rt) = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+        else {
+            return PortalOutcome::Unavailable;
+        };
+
+        rt.block_on(async {
+            let Ok(Ok(conn)) =
+                tokio::time::timeout(Duration::from_secs(2), zbus::Connection::session()).await
+            else {
+                return PortalOutcome::Unavailable;
+            };
+
+            // Query Properties.Get directly so D-Bus activates org.freedesktop.portal.Desktop
+            // if it is activatable instead of falsely failing a NameHasOwner check.
+            let has_gs_iface = tokio::time::timeout(
+                Duration::from_millis(2000),
+                conn.call_method(
+                    Some(PORTAL_BUS),
+                    PORTAL_PATH,
+                    Some("org.freedesktop.DBus.Properties"),
+                    "Get",
+                    &(GS_IFACE, "version"),
+                ),
+            )
+            .await
+            .is_ok_and(|r| r.is_ok());
+            if !has_gs_iface {
+                return PortalOutcome::Unavailable;
+            }
+
+            let Some(unique) = conn.unique_name().map(|u| u.to_string()) else {
+                return PortalOutcome::Unavailable;
+            };
+            let sender = unique.trim_start_matches(':').replace('.', "_");
+
+            let Ok(act_rule) = zbus::MatchRule::builder()
+                .msg_type(zbus::message::Type::Signal)
+                .interface(GS_IFACE)
+                .and_then(|b| b.member("Activated"))
+                .and_then(|b| b.path(PORTAL_PATH))
+                .map(|b| b.build())
+            else {
+                return PortalOutcome::Unavailable;
+            };
+            let Ok(mut act_stream) =
+                zbus::MessageStream::for_match_rule(act_rule, &conn, Some(32)).await
+            else {
+                return PortalOutcome::Unavailable;
+            };
+
+            let mut active_session: Option<OwnedObjectPath> = None;
+            let mut last_cfg_gen = u32::MAX;
+
+            loop {
+                if stopped.load(Ordering::Acquire) {
+                    if let Some(s) = active_session.take() {
+                        let _ = conn
+                            .call_method(
+                                Some(PORTAL_BUS),
+                                s.as_str(),
+                                Some(SESS_IFACE),
+                                "Close",
+                                &(),
+                            )
+                            .await;
+                    }
+                    return PortalOutcome::Closed;
+                }
+                let cur_gen = cfg_gen.load(Ordering::Acquire);
+                if cur_gen != last_cfg_gen {
+                    last_cfg_gen = cur_gen;
+                    if let Some(old_sess) = active_session.take() {
+                        let _ = conn
+                            .call_method(
+                                Some(PORTAL_BUS),
+                                old_sess.as_str(),
+                                Some(SESS_IFACE),
+                                "Close",
+                                &(),
+                            )
+                            .await;
+                    }
+
+                    let cfg = shared_cfg.lock().clone();
+                    let mut requested: Vec<(GlobalHotkeyAction, String)> = Vec::new();
+                    let mut unmappable: Vec<GlobalHotkeyAction> = Vec::new();
+                    for &action in ALL_HOTKEY_ACTIONS {
+                        if !cfg.is_action_enabled(action) {
+                            continue;
+                        }
+                        let bind = cfg.binding(action);
+                        if !bind.is_safe_global() {
+                            continue;
+                        }
+                        if let Some(trigger) = binding_to_portal_trigger(bind) {
+                            requested.push((action, trigger));
+                        } else {
+                            unmappable.push(action);
+                        }
+                    }
+
+                    if requested.is_empty() {
+                        *failed_actions.lock() = unmappable;
+                    } else {
+                        let seq = REQ_SEQ.fetch_add(1, Ordering::Relaxed);
+                        let req_token = format!("rustsound_gs_req_{}_{seq}", std::process::id());
+                        let sess_token = format!("rustsound_gs_sess_{}_{seq}", std::process::id());
+                        let req_path = format!(
+                            "/org/freedesktop/portal/desktop/request/{sender}/{req_token}"
+                        );
+                        let Ok(req_rule) = zbus::MatchRule::builder()
+                            .msg_type(zbus::message::Type::Signal)
+                            .interface(REQ_IFACE)
+                            .and_then(|b| b.member("Response"))
+                            .and_then(|b| b.path(req_path.as_str()))
+                            .map(|b| b.build())
+                        else {
+                            return PortalOutcome::Unavailable;
+                        };
+                        let Ok(mut resp_stream) =
+                            zbus::MessageStream::for_match_rule(req_rule, &conn, Some(4)).await
+                        else {
+                            return PortalOutcome::Unavailable;
+                        };
+                        let mut opts: HashMap<&str, Value<'_>> = HashMap::new();
+                        opts.insert("handle_token", Value::from(req_token.as_str()));
+                        opts.insert("session_handle_token", Value::from(sess_token.as_str()));
+                        let create_ok = tokio::time::timeout(
+                            Duration::from_secs(3),
+                            conn.call_method(
+                                Some(PORTAL_BUS),
+                                PORTAL_PATH,
+                                Some(GS_IFACE),
+                                "CreateSession",
+                                &(opts,),
+                            ),
+                        )
+                        .await
+                        .is_ok_and(|r| r.is_ok());
+                        if !create_ok {
+                            return PortalOutcome::Unavailable;
+                        }
+                        let sess_path = match tokio::time::timeout(
+                            Duration::from_secs(5),
+                            resp_stream.next(),
+                        )
+                        .await
+                        {
+                            Ok(Some(Ok(msg))) => {
+                                let Ok((code, results)): Result<
+                                    (u32, HashMap<String, OwnedValue>),
+                                    _,
+                                > = msg.body().deserialize()
+                                else {
+                                    return PortalOutcome::Unavailable;
+                                };
+                                if code != 0 {
+                                    tracing::info!(
+                                        "GlobalShortcuts CreateSession denied/failed (code={code})"
+                                    );
+                                    return PortalOutcome::Unavailable;
+                                }
+                                let extracted = results.get("session_handle").and_then(|v| {
+                                    <&str>::try_from(v)
+                                        .ok()
+                                        .and_then(|s| OwnedObjectPath::try_from(s).ok())
+                                        .or_else(|| {
+                                            <&zbus::zvariant::ObjectPath<'_>>::try_from(v)
+                                                .ok()
+                                                .and_then(|p| {
+                                                    OwnedObjectPath::try_from(p.as_str()).ok()
+                                                })
+                                        })
+                                });
+                                let Some(p) = extracted else {
+                                    return PortalOutcome::Unavailable;
+                                };
+                                p
+                            }
+                            _ => return PortalOutcome::Unavailable,
+                        };
+                        drop(resp_stream);
+
+                        // Bind requested shortcuts inside the newly opened portal session.
+                        let bseq = REQ_SEQ.fetch_add(1, Ordering::Relaxed);
+                        let bind_token = format!("rustsound_gs_bind_{}_{bseq}", std::process::id());
+                        let bind_path = format!(
+                            "/org/freedesktop/portal/desktop/request/{sender}/{bind_token}"
+                        );
+                        let Ok(bind_rule) = zbus::MatchRule::builder()
+                            .msg_type(zbus::message::Type::Signal)
+                            .interface(REQ_IFACE)
+                            .and_then(|b| b.member("Response"))
+                            .and_then(|b| b.path(bind_path.as_str()))
+                            .map(|b| b.build())
+                        else {
+                            let _ = conn
+                                .call_method(
+                                    Some(PORTAL_BUS),
+                                    sess_path.as_str(),
+                                    Some(SESS_IFACE),
+                                    "Close",
+                                    &(),
+                                )
+                                .await;
+                            return PortalOutcome::Unavailable;
+                        };
+                        let Ok(mut bind_stream) =
+                            zbus::MessageStream::for_match_rule(bind_rule, &conn, Some(4)).await
+                        else {
+                            let _ = conn
+                                .call_method(
+                                    Some(PORTAL_BUS),
+                                    sess_path.as_str(),
+                                    Some(SESS_IFACE),
+                                    "Close",
+                                    &(),
+                                )
+                                .await;
+                            return PortalOutcome::Unavailable;
+                        };
+
+                        let shortcuts: Vec<(&str, HashMap<&str, Value<'_>>)> = requested
+                            .iter()
+                            .map(|(act, trigger)| {
+                                let mut props: HashMap<&str, Value<'_>> = HashMap::new();
+                                props.insert(
+                                    "description",
+                                    Value::from(action_description(*act)),
+                                );
+                                props.insert(
+                                    "preferred_trigger",
+                                    Value::from(trigger.as_str()),
+                                );
+                                (action_id(*act), props)
+                            })
+                            .collect();
+                        let mut bind_opts: HashMap<&str, Value<'_>> = HashMap::new();
+                        bind_opts.insert("handle_token", Value::from(bind_token.as_str()));
+
+                        let bind_call_ok = tokio::time::timeout(
+                            Duration::from_secs(3),
+                            conn.call_method(
+                                Some(PORTAL_BUS),
+                                PORTAL_PATH,
+                                Some(GS_IFACE),
+                                "BindShortcuts",
+                                &(sess_path.clone(), shortcuts, "", bind_opts),
+                            ),
+                        )
+                        .await
+                        .is_ok_and(|r| r.is_ok());
+                        if !bind_call_ok {
+                            let _ = conn
+                                .call_method(
+                                    Some(PORTAL_BUS),
+                                    sess_path.as_str(),
+                                    Some(SESS_IFACE),
+                                    "Close",
+                                    &(),
+                                )
+                                .await;
+                            return PortalOutcome::Unavailable;
+                        }
+
+                        match tokio::time::timeout(Duration::from_secs(60), bind_stream.next())
+                            .await
+                        {
+                            Ok(Some(Ok(msg))) => {
+                                let Ok((code, _results)): Result<
+                                    (u32, HashMap<String, OwnedValue>),
+                                    _,
+                                > = msg.body().deserialize()
+                                else {
+                                    let _ = conn
+                                        .call_method(
+                                            Some(PORTAL_BUS),
+                                            sess_path.as_str(),
+                                            Some(SESS_IFACE),
+                                            "Close",
+                                            &(),
+                                        )
+                                        .await;
+                                    return PortalOutcome::Unavailable;
+                                };
+                                if code != 0 {
+                                    tracing::info!(
+                                        "GlobalShortcuts BindShortcuts denied/cancelled (code={code})"
+                                    );
+                                    let _ = conn
+                                        .call_method(
+                                            Some(PORTAL_BUS),
+                                            sess_path.as_str(),
+                                            Some(SESS_IFACE),
+                                            "Close",
+                                            &(),
+                                        )
+                                        .await;
+                                    return PortalOutcome::Unavailable;
+                                }
+                                active_session = Some(sess_path);
+                                *failed_actions.lock() = unmappable;
+                                tracing::info!(
+                                    "Wayland GlobalShortcuts portal active ({} bindings)",
+                                    requested.len()
+                                );
+                            }
+                            _ => {
+                                let _ = conn
+                                    .call_method(
+                                        Some(PORTAL_BUS),
+                                        sess_path.as_str(),
+                                        Some(SESS_IFACE),
+                                        "Close",
+                                        &(),
+                                    )
+                                    .await;
+                                return PortalOutcome::Unavailable;
+                            }
+                        }
+                    }
+                }
+
+                tokio::select! {
+                    maybe_msg = act_stream.next() => {
+                        let Some(Ok(msg)) = maybe_msg else {
+                            break;
+                        };
+                        if paused.load(Ordering::Acquire) {
+                            continue;
+                        }
+                        if let Ok((sess, shortcut_id, _ts, _opts)) = msg.body().deserialize::<(
+                            OwnedObjectPath,
+                            String,
+                            u64,
+                            HashMap<String, OwnedValue>,
+                        )>()
+                            && active_session.as_ref() == Some(&sess)
+                            && let Some(action) = action_from_id(&shortcut_id)
+                            && tx.send(action).is_err()
+                        {
+                            if let Some(s) = active_session.take() {
+                                let _ = conn
+                                    .call_method(
+                                        Some(PORTAL_BUS),
+                                        s.as_str(),
+                                        Some(SESS_IFACE),
+                                        "Close",
+                                        &(),
+                                    )
+                                    .await;
+                            }
+                            return PortalOutcome::Closed;
+                        }
+                    }
+                    _ = tokio::time::sleep(Duration::from_millis(120)) => {}
+                }
+            }
+
+            if let Some(s) = active_session.take() {
+                let _ = conn
+                    .call_method(
+                        Some(PORTAL_BUS),
+                        s.as_str(),
+                        Some(SESS_IFACE),
+                        "Close",
+                        &(),
+                    )
+                    .await;
+            }
+            PortalOutcome::Unavailable
+        })
+    }
+
+    pub fn run_loop(
+        shared_cfg: Arc<Mutex<GlobalHotkeysConfig>>,
+        paused: Arc<AtomicBool>,
+        stopped: Arc<AtomicBool>,
+        failed_actions: Arc<Mutex<Vec<GlobalHotkeyAction>>>,
+        reload_gen: Arc<AtomicU32>,
+        cfg_gen: Arc<AtomicU32>,
+        tx: mpsc::Sender<GlobalHotkeyAction>,
+    ) {
+        let has_wayland = std::env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty());
+        let has_display = std::env::var_os("DISPLAY").is_some_and(|v| !v.is_empty());
+        if has_wayland {
+            match run_wayland_portal_loop(
+                &shared_cfg,
+                &paused,
+                &stopped,
+                &failed_actions,
+                &cfg_gen,
+                &tx,
+            ) {
+                PortalOutcome::Closed => return,
+                PortalOutcome::Unavailable => {
+                    if !has_display {
+                        tracing::info!("Wayland GlobalShortcuts portal unavailable and no X11 DISPLAY; global hotkeys rely on MPRIS2/compositor binds");
+                        let cfg = shared_cfg.lock().clone();
+                        let active_failed: Vec<_> = ALL_HOTKEY_ACTIONS
+                            .iter()
+                            .copied()
+                            .filter(|&a| cfg.is_action_enabled(a) && cfg.binding(a).is_safe_global())
+                            .collect();
+                        *failed_actions.lock() = active_failed;
+                        return;
+                    }
+                    tracing::warn!("Wayland GlobalShortcuts portal unavailable or denied; falling back to X11 GrabKey (active for focused XWayland windows)");
+                }
+            }
+        }
+        let Ok((conn, screen_num)) = RustConnection::connect(None) else {
+            return;
+        };
+        let Some(root) = conn.setup().roots.get(screen_num).map(|s| s.root) else {
+            return;
+        };
+        let keymap = build_keysym_map(&conn);
+
+        let mut grabbed: HashMap<(u8, u16), GlobalHotkeyAction> = HashMap::new();
+        let mut last_gen = u32::MAX;
+
+        loop {
+            if stopped.load(Ordering::Acquire) {
+                for &(kc, mods) in grabbed.keys() {
+                    for extra in [0u16, MOD_CAPS, MOD_NUM, MOD_CAPS | MOD_NUM] {
+                        let _ = conn.ungrab_key(kc, root, ModMask::from(mods | extra));
+                    }
+                }
+                let _ = conn.flush();
+                return;
+            }
+            let cur_gen = reload_gen.load(Ordering::Acquire);
+            if cur_gen != last_gen {
+                last_gen = cur_gen;
+                // Ungrab previous keys
+                for &(kc, mods) in grabbed.keys() {
+                    for extra in [0u16, MOD_CAPS, MOD_NUM, MOD_CAPS | MOD_NUM] {
+                        let _ = conn.ungrab_key(kc, root, ModMask::from(mods | extra));
+                    }
+                }
+                grabbed.clear();
+                let mut failed = Vec::new();
+                if !paused.load(Ordering::Acquire) {
+                    let cfg = shared_cfg.lock().clone();
+                    for &action in ALL_HOTKEY_ACTIONS {
+                        if !cfg.is_action_enabled(action) {
+                            continue;
+                        }
+                        let bind = cfg.binding(action);
+                        if !bind.is_safe_global() {
+                            continue;
+                        }
+                        let Some(keysym) = vk_to_x11_keysym(bind.vk) else {
+                            failed.push(action);
+                            continue;
+                        };
+                        let Some(&kc) = keymap.get(&keysym) else {
+                            failed.push(action);
+                            continue;
+                        };
+                        let mods = binding_mods(bind);
+                        let mut ok = true;
+                        for extra in [0u16, MOD_CAPS, MOD_NUM, MOD_CAPS | MOD_NUM] {
+                            let grabbed_ok = matches!(
+                                conn.grab_key(
+                                    false,
+                                    root,
+                                    ModMask::from(mods | extra),
+                                    kc,
+                                    GrabMode::ASYNC,
+                                    GrabMode::ASYNC,
+                                ),
+                                Ok(cookie) if cookie.check().is_ok()
+                            );
+                            if !grabbed_ok {
+                                ok = false;
+                            }
+                        }
+                        if ok {
+                            grabbed.insert((kc, mods), action);
+                        } else {
+                            failed.push(action);
+                        }
+                    }
+                }
+                let _ = conn.flush();
+                *failed_actions.lock() = failed;
+            }
+
+            loop {
+                match conn.poll_for_event() {
+                    Ok(Some(Event::KeyPress(ev))) => {
+                        if !paused.load(Ordering::Acquire) {
+                            let state_bits = u16::from(ev.state);
+                            let clean_mods = state_bits & (MOD_CTRL | MOD_ALT | MOD_SHIFT);
+                            if let Some(&action) = grabbed.get(&(ev.detail, clean_mods))
+                                && tx.send(action).is_err()
+                            {
+                                return;
+                            }
+                        }
+                    }
+                    Ok(Some(_)) => {}
+                    Ok(None) => break,
+                    Err(_) => return,
+                }
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+    }
+
+    fn binding_mods(bind: HotkeyBinding) -> u16 {
+        let mut m = 0u16;
+        if bind.ctrl {
+            m |= MOD_CTRL;
+        }
+        if bind.alt {
+            m |= MOD_ALT;
+        }
+        if bind.shift {
+            m |= MOD_SHIFT;
+        }
+        m
+    }
+
+    fn build_keysym_map(conn: &RustConnection) -> HashMap<u32, u8> {
+        let min_kc = conn.setup().min_keycode;
+        let max_kc = conn.setup().max_keycode;
+        let count = max_kc.saturating_sub(min_kc).saturating_add(1);
+        let mut map = HashMap::new();
+        let Some(reply) = conn
+            .get_keyboard_mapping(min_kc, count)
+            .ok()
+            .and_then(|c| c.reply().ok())
+        else {
+            return map;
+        };
+        let per = reply.keysyms_per_keycode as usize;
+        if per == 0 {
+            return map;
+        }
+        for (i, chunk) in reply.keysyms.chunks(per).enumerate() {
+            let kc = min_kc.saturating_add(i as u8);
+            for &sym in chunk.iter().take(2) {
+                if sym != 0 {
+                    map.entry(sym).or_insert(kc);
+                }
+            }
+        }
+        map
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn foreground_fullscreen_and_battery_saver_never_throttle_active_audio() {
+        let mut controller = super::GameModeController::new(super::GameModeConfig::default());
+        controller.auto_fullscreen_detected = true;
+        assert!(controller.should_lower_process_priority(false));
+        assert!(!controller.should_lower_process_priority(true));
+        controller.auto_fullscreen_detected = false;
+        controller.on_battery_detected = true;
+        assert!(controller.should_lower_process_priority(false));
+        assert!(!controller.should_lower_process_priority(true));
+    }
+
     use super::*;
 
     #[test]
@@ -1161,16 +2030,16 @@ mod tests {
     #[test]
     fn duplicate_detection_and_vk_roundtrip() {
         let mut cfg = GlobalHotkeysConfig::default();
-        let dup = cfg.find_duplicate(
-            GlobalHotkeyAction::NextTrack,
-            cfg.play_pause_bind,
-        );
+        let dup = cfg.find_duplicate(GlobalHotkeyAction::NextTrack, cfg.play_pause_bind);
         assert_eq!(dup, Some(GlobalHotkeyAction::PlayPause));
 
         let custom = HotkeyBinding::new(true, true, false, true, 0x78); // Ctrl+Shift+F9
         cfg.set_binding(GlobalHotkeyAction::MuteToggle, custom);
         assert!(cfg.is_action_enabled(GlobalHotkeyAction::MuteToggle));
-        assert_eq!(cfg.find_duplicate(GlobalHotkeyAction::MuteToggle, custom), None);
+        assert_eq!(
+            cfg.find_duplicate(GlobalHotkeyAction::MuteToggle, custom),
+            None
+        );
 
         for key in [
             egui::Key::A,
@@ -1185,5 +2054,36 @@ mod tests {
             let vk = egui_key_to_vk(key).expect("vk");
             assert_eq!(vk_to_egui_key(vk), Some(key));
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_keysym_mapping_covers_media_and_common_keys() {
+        use super::linux_hotkeys::{
+            action_from_id, action_id, binding_to_portal_trigger, vk_to_x11_keysym,
+        };
+        assert_eq!(vk_to_x11_keysym(0xB3), Some(0x1008_FF14)); // Play/Pause
+        assert_eq!(vk_to_x11_keysym(0xB0), Some(0x1008_FF17)); // Next
+        assert_eq!(vk_to_x11_keysym(0xB1), Some(0x1008_FF16)); // Prev
+        assert_eq!(vk_to_x11_keysym(0x41), Some(0x61)); // A -> 'a'
+        assert_eq!(vk_to_x11_keysym(0x20), Some(0x20)); // Space
+        assert_eq!(vk_to_x11_keysym(0x70), Some(0xFFBE)); // F1
+        assert_eq!(vk_to_x11_keysym(0x00), None);
+
+        for &act in ALL_HOTKEY_ACTIONS {
+            assert_eq!(action_from_id(action_id(act)), Some(act));
+        }
+        assert_eq!(
+            binding_to_portal_trigger(HotkeyBinding::new(true, true, true, false, 0x50)),
+            Some("CTRL+ALT+p".to_string())
+        );
+        assert_eq!(
+            binding_to_portal_trigger(HotkeyBinding::new(true, false, false, false, 0xB3)),
+            Some("XF86AudioPlay".to_string())
+        );
+        assert_eq!(
+            binding_to_portal_trigger(HotkeyBinding::new(true, false, false, false, 0x4E)),
+            None
+        );
     }
 }

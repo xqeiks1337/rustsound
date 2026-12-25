@@ -16,7 +16,10 @@ pub struct NetConfigDraft {
     pub desync: DesyncStrategy,
     pub data_saver_mode: bool,
     pub upstream_proxy: String,
+    pub mtproto_proxy: String,
+    pub ws_proxy: String,
     pub api_relay_base: String,
+    pub custom_doh_url: String,
     pub dirty: bool,
     pub initialized: bool,
     pub last_validation_error: Option<String>,
@@ -34,7 +37,10 @@ impl Default for NetConfigDraft {
             desync: DesyncStrategy::Auto,
             data_saver_mode: false,
             upstream_proxy: String::new(),
+            mtproto_proxy: String::new(),
+            ws_proxy: String::new(),
             api_relay_base: String::new(),
+            custom_doh_url: String::new(),
             dirty: false,
             initialized: false,
             last_validation_error: None,
@@ -67,7 +73,10 @@ impl NetConfigDraft {
         self.desync = cfg.desync;
         self.data_saver_mode = cfg.data_saver_mode;
         self.upstream_proxy = cfg.upstream_proxy.clone().unwrap_or_default();
+        self.mtproto_proxy = cfg.mtproto_proxy.clone().unwrap_or_default();
+        self.ws_proxy = cfg.ws_proxy.clone().unwrap_or_default();
         self.api_relay_base = cfg.api_relay_base.clone().unwrap_or_default();
+        self.custom_doh_url = cfg.custom_doh_url.clone().unwrap_or_default();
         self.dirty = false;
         self.initialized = true;
         self.last_validation_error = None;
@@ -86,7 +95,12 @@ impl NetConfigDraft {
         self.last_validation_error = None;
         self.probe_result = None;
         if new_mode == NetMode::UpstreamProxy && self.upstream_proxy.trim().is_empty() {
-            // Keep form open in UpstreamProxy draft state; let user type/paste their proxy URL first.
+            return false;
+        }
+        if new_mode == NetMode::MtprotoProxy && self.mtproto_proxy.trim().is_empty() {
+            return false;
+        }
+        if new_mode == NetMode::WsProxy && self.ws_proxy.trim().is_empty() {
             return false;
         }
         // If user already had valid proxy/relay text or switched to Direct/Auto without unsaved text edits,
@@ -137,7 +151,12 @@ impl NetConfigDraft {
             || self.desync != active_saved.desync
             || self.data_saver_mode != active_saved.data_saver_mode
             || self.upstream_proxy.trim() != saved_proxy
+            || self.mtproto_proxy.trim()
+                != active_saved.mtproto_proxy.as_deref().unwrap_or("").trim()
+            || self.ws_proxy.trim() != active_saved.ws_proxy.as_deref().unwrap_or("").trim()
             || self.api_relay_base.trim().trim_end_matches('/') != saved_relay
+            || self.custom_doh_url.trim()
+                != active_saved.custom_doh_url.as_deref().unwrap_or("").trim()
     }
 
     /// Returns whether the Apply / Save button should be enabled right now.
@@ -182,12 +201,72 @@ impl NetConfigDraft {
             return Err(msg);
         }
 
+        if cfg.mode == NetMode::MtprotoProxy {
+            let msg = "MTProto работает только с Telegram. Выбери HTTP/SOCKS5 или WebSocket-прокси для SoundCloud.".to_string();
+            self.last_validation_error = Some(msg.clone());
+            self.dirty = true;
+            return Err(msg);
+        }
+
+        let ws_trim = self.ws_proxy.trim();
+        if ws_trim.is_empty() {
+            cfg.ws_proxy = None;
+        } else {
+            let entries: Vec<&str> = ws_trim
+                .split([',', ';', '\n', '\r'])
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .collect();
+            if entries.is_empty()
+                || entries.iter().any(|entry| {
+                    let Some(rest) = entry
+                        .strip_prefix("ws://")
+                        .or_else(|| entry.strip_prefix("wss://"))
+                    else {
+                        return true;
+                    };
+                    let host = rest.split(['/', '?', '#']).next().unwrap_or("");
+                    host.is_empty()
+                        || host.contains('@')
+                        || entry.contains('#')
+                        || entry.chars().any(char::is_whitespace)
+                })
+            {
+                let msg = "Каждый WS-прокси должен быть валидным ws:// или wss:// URL (можно через запятую)".to_string();
+                self.last_validation_error = Some(msg.clone());
+                self.dirty = true;
+                return Err(msg);
+            }
+            cfg.ws_proxy = Some(entries.join(", "));
+        }
+        if cfg.mode == NetMode::WsProxy && cfg.ws_proxy.is_none() {
+            let msg = "Для режима «WS Proxy» укажи адрес прокси (wss://host/path).".to_string();
+            self.last_validation_error = Some(msg.clone());
+            self.dirty = true;
+            return Err(msg);
+        }
+
         let relay_trim = self.api_relay_base.trim();
         if relay_trim.is_empty() {
             cfg.api_relay_base = None;
         } else {
             match rc_net::validate_api_relay_url(relay_trim) {
                 Ok(norm) => cfg.api_relay_base = Some(norm),
+                Err(e) => {
+                    let msg = format!("{e:#}");
+                    self.last_validation_error = Some(msg.clone());
+                    self.dirty = true;
+                    return Err(msg);
+                }
+            }
+        }
+
+        let doh_trim = self.custom_doh_url.trim();
+        if doh_trim.is_empty() {
+            cfg.custom_doh_url = None;
+        } else {
+            match rc_net::validate_doh_url(doh_trim) {
+                Ok(norm) => cfg.custom_doh_url = Some(norm),
                 Err(e) => {
                     let msg = format!("{e:#}");
                     self.last_validation_error = Some(msg.clone());
@@ -240,7 +319,10 @@ mod tests {
         assert!(draft.can_apply(&saved, false));
         let built = draft.build_validated_config(&saved).unwrap();
         assert_eq!(built.mode, NetMode::UpstreamProxy);
-        assert_eq!(built.upstream_proxy.as_deref(), Some("socks5://127.0.0.1:1080"));
+        assert_eq!(
+            built.upstream_proxy.as_deref(),
+            Some("socks5://127.0.0.1:1080")
+        );
     }
 
     #[test]
@@ -256,8 +338,17 @@ mod tests {
         assert_eq!(draft.upstream_proxy, "http://127.0.0.1:8080");
         assert_eq!(draft.mode, NetMode::UpstreamProxy);
         assert!(draft.dirty);
-        assert!(draft.can_apply(&saved, false), "Retry must stay enabled after DB failure");
-        assert!(draft.last_validation_error.as_deref().unwrap().contains("SQLITE_BUSY"));
+        assert!(
+            draft.can_apply(&saved, false),
+            "Retry must stay enabled after DB failure"
+        );
+        assert!(
+            draft
+                .last_validation_error
+                .as_deref()
+                .unwrap()
+                .contains("SQLITE_BUSY")
+        );
 
         // Retry succeeds
         let mut persisted = saved.clone();
@@ -279,5 +370,24 @@ mod tests {
         assert_eq!(draft.upstream_proxy, "ftp://bad-scheme:21");
         assert!(draft.dirty);
         assert!(draft.last_validation_error.is_some());
+    }
+
+    #[test]
+    fn custom_doh_url_validates_and_tracks_unsaved_changes() {
+        let saved = NetConfig::default();
+        let mut draft = NetConfigDraft::from_config(&saved);
+        draft.custom_doh_url = "http://insecure.example/dns-query".into();
+        draft.mark_dirty();
+        assert!(draft.build_validated_config(&saved).is_err());
+        assert_eq!(draft.custom_doh_url, "http://insecure.example/dns-query");
+
+        draft.custom_doh_url = "https://dns.adguard-dns.com/resolve".into();
+        draft.mark_dirty();
+        assert!(draft.has_unsaved_changes(&saved));
+        let built = draft.build_validated_config(&saved).unwrap();
+        assert_eq!(
+            built.custom_doh_url.as_deref(),
+            Some("https://dns.adguard-dns.com/resolve")
+        );
     }
 }

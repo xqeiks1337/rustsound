@@ -286,11 +286,6 @@ fn subtle_action_pill(
 
 /// Экран входа 1-в-1 к официальному окну SoundCloud + автоподхват с браузера, вход по куки и настройка обхода.
 pub fn render_mandatory_auth_screen(ui: &mut Ui, hub: &mut DataHub) {
-    // Автоматический подхват аккаунта из браузера при первом показе экрана входа.
-    if matches!(hub.auth, AuthPhase::Required { error: None }) {
-        hub.maybe_auto_pickup_browser_account();
-    }
-
     let avail = ui.available_size();
     let card_inner_w = (avail.x - 84.0).clamp(280.0, 386.0);
     let muted = Color32::from_rgb(164, 166, 174);
@@ -339,10 +334,10 @@ pub fn render_mandatory_auth_screen(ui: &mut Ui, hub: &mut DataHub) {
                                 return;
                             }
 
-                            // 3 official provider pill buttons matching SoundCloud screenshot 1-to-1
+                            // 3 official provider pill buttons open the real chosen/default browser
                             let launch_browser_flow = |hub: &mut DataHub| {
-                                if rc_core::auth::has_supported_login_browser() {
-                                    hub.start_browser_auto_login();
+                                if rc_core::sc_auth::has_supported_login_browser() {
+                                    hub.start_browser_auto_login(None);
                                 } else {
                                     hub.open_signin_page();
                                 }
@@ -470,7 +465,7 @@ pub fn render_mandatory_auth_screen(ui: &mut Ui, hub: &mut DataHub) {
                                     ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
                                 }
                                 if tos.clicked() {
-                                    let _ = rc_core::auth::open_in_default_browser(
+                                    let _ = rc_core::sc_auth::open_in_default_browser(
                                         "https://soundcloud.com/terms-of-use",
                                     );
                                 }
@@ -483,7 +478,7 @@ pub fn render_mandatory_auth_screen(ui: &mut Ui, hub: &mut DataHub) {
                                     ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
                                 }
                                 if priv_r.clicked() {
-                                    let _ = rc_core::auth::open_in_default_browser(
+                                    let _ = rc_core::sc_auth::open_in_default_browser(
                                         "https://soundcloud.com/pages/privacy",
                                     );
                                 }
@@ -535,25 +530,57 @@ pub fn render_mandatory_auth_screen(ui: &mut Ui, hub: &mut DataHub) {
                             );
                             ui.add_space(12.0);
 
-                            // 1-click Auto-pickup from installed browsers
-                            if subtle_action_pill(
-                                ui,
-                                loc(
-                                    "Auto-detect account from browser",
-                                    "Автоподхват аккаунта с браузера",
-                                ),
-                                Vec2::new(card_inner_w, 38.0),
-                                Color32::from_rgb(24, 34, 52),
-                                Color32::from_rgb(33, 47, 72),
-                                Color32::from_rgb(218, 234, 255),
-                                Color32::from_rgb(56, 84, 126),
-                            )
-                            .clicked()
-                            {
-                                hub.start_browser_cookie_pickup(false);
+                            // Optional browser selector when multiple Chromium/Gecko browsers are installed
+                            if hub.available_login_browsers.len() > 1 {
+                                let current_label = hub
+                                    .available_login_browsers
+                                    .iter()
+                                    .find(|b| hub.selected_login_browser.as_deref() == Some(b.id.as_str()))
+                                    .or_else(|| hub.available_login_browsers.first())
+                                    .map(|b| {
+                                        if b.is_default {
+                                            format!("{} ({})", b.display_name, loc("default", "по умолчанию"))
+                                        } else {
+                                            b.display_name.clone()
+                                        }
+                                    })
+                                    .unwrap_or_else(|| loc("Default browser", "Браузер по умолчанию").to_string());
+                                let mut picked: Option<Option<String>> = None;
+                                ui.horizontal(|ui| {
+                                    ui.label(txt_reg(
+                                        loc("Login browser:", "Браузер входа:"),
+                                        11.5,
+                                        muted,
+                                    ));
+                                    egui::ComboBox::from_id_salt("sc_login_browser_picker")
+                                        .width((card_inner_w - 110.0).max(150.0))
+                                        .selected_text(current_label)
+                                        .show_ui(ui, |ui| {
+                                            for b in &hub.available_login_browsers {
+                                                let lbl = if b.is_default {
+                                                    format!(
+                                                        "{} ({})",
+                                                        b.display_name,
+                                                        loc("default", "по умолчанию")
+                                                    )
+                                                } else {
+                                                    b.display_name.clone()
+                                                };
+                                                let selected = hub.selected_login_browser.as_deref()
+                                                    == Some(b.id.as_str())
+                                                    || (hub.selected_login_browser.is_none()
+                                                        && b.is_default);
+                                                if ui.selectable_label(selected, lbl).clicked() {
+                                                    picked = Some(Some(b.id.clone()));
+                                                }
+                                            }
+                                        });
+                                });
+                                if let Some(choice) = picked {
+                                    hub.select_login_browser(choice);
+                                }
+                                ui.add_space(10.0);
                             }
-
-                            ui.add_space(8.0);
 
                             // Cookie login + Bypass / Proxy toggle row
                             let half_w = (card_inner_w - 8.0) * 0.5;
@@ -737,39 +764,47 @@ fn render_waiting_body(ui: &mut Ui, hub: &mut DataHub, card_inner_w: f32, muted:
             loc("Checking saved session…", "Проверяем сохранённую сессию…").to_string()
         } else if let Some(ref stage) = hub.browser_login_stage {
             match stage {
-                rc_core::auth::BrowserLoginStage::ScanningBrowsers => loc(
-                    "Scanning installed browsers for SoundCloud account…",
-                    "Ищем аккаунт SoundCloud в браузерах…",
+                rc_core::LoginStage::ScanningBrowsers => loc(
+                    "Scanning Firefox profiles for SoundCloud account…",
+                    "Ищем аккаунт SoundCloud в Firefox / Zen…",
                 )
                 .to_string(),
-                rc_core::auth::BrowserLoginStage::ImportingFromBrowser(browser) => format!(
+                rc_core::LoginStage::ImportingFromBrowser(browser) => format!(
                     "{} ({browser})…",
                     loc(
-                        "Auto-connecting account from browser",
+                        "Connecting account from browser",
                         "Подхватываем аккаунт из браузера",
                     )
                 ),
-                rc_core::auth::BrowserLoginStage::LaunchingBrowser => loc(
-                    "Launching browser with built-in bypass…",
-                    "Открываем окно браузера со встроенным обходом…",
-                )
-                .to_string(),
-                rc_core::auth::BrowserLoginStage::WaitingForSignIn => loc(
-                    "Finish signing in in the browser window — Rustsound will catch the account automatically.",
-                    "Заверши вход в открывшемся окне браузера — аккаунт подхватится автоматически.",
-                )
-                .to_string(),
-                rc_core::auth::BrowserLoginStage::SavingSession => loc(
+                rc_core::LoginStage::LaunchingBrowser(browser) => format!(
+                    "{} ({browser})…",
+                    loc(
+                        "Opening browser with built-in bypass",
+                        "Открываем браузер со встроенным обходом",
+                    )
+                ),
+                rc_core::LoginStage::WaitingForSignIn(browser) => format!(
+                    "{} ({browser}). {}",
+                    loc(
+                        "Sign in in the browser window Rustsound opened",
+                        "Войди в окне браузера, которое открыл Rustsound",
+                    ),
+                    loc(
+                        "Account and likes cookies are picked up automatically.",
+                        "Аккаунт и cookies для лайков подхватятся сами.",
+                    )
+                ),
+                rc_core::LoginStage::SavingSession => loc(
                     "Saving captured session securely…",
                     "Сохраняем полученную сессию в защищённое хранилище…",
                 )
                 .to_string(),
-                rc_core::auth::BrowserLoginStage::VerifyingSession => loc(
+                rc_core::LoginStage::VerifyingSession => loc(
                     "Confirming SoundCloud session (/me)…",
                     "Подтверждаем сессию SoundCloud (/me)…",
                 )
                 .to_string(),
-                rc_core::auth::BrowserLoginStage::VerificationRetrying {
+                rc_core::LoginStage::VerificationRetrying {
                     reason,
                     retry_in_secs,
                 } => {

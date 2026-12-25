@@ -4,8 +4,8 @@ use std::sync::atomic::{AtomicIsize, Ordering};
 use windows_sys::Win32::Graphics::Dwm::DwmSetWindowAttribute;
 use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    GetSystemMetrics, SM_CXSCREEN, SM_CYSCREEN, SWP_FRAMECHANGED, SWP_NOMOVE, SWP_NOSIZE,
-    SWP_NOZORDER, SetWindowPos,
+    GetSystemMetrics, SM_CXSCREEN, SM_CYSCREEN, STYLESTRUCT, SWP_FRAMECHANGED, SWP_NOMOVE,
+    SWP_NOSIZE, SWP_NOZORDER, SetWindowPos,
 };
 
 const DWMWA_USE_IMMERSIVE_DARK_MODE: u32 = 20;
@@ -18,6 +18,8 @@ const GWLP_WNDPROC: i32 = -4;
 const WS_MAXIMIZEBOX: isize = 0x0001_0000;
 const WS_THICKFRAME: isize = 0x0004_0000;
 const WS_CAPTION: isize = 0x00C0_0000;
+/// Styles that make Windows reserve room for its own frame around the window.
+const FRAME_STYLES: isize = WS_THICKFRAME | WS_MAXIMIZEBOX | WS_CAPTION;
 
 #[link(name = "user32")]
 unsafe extern "system" {
@@ -66,9 +68,11 @@ pub fn init_locked_glass_window(cc: &eframe::CreationContext<'_>) {
         return;
     }
 
-    unsafe {
-        let h = hwnd as *mut c_void;
+    unsafe { lock_window(hwnd as *mut c_void) };
+}
 
+unsafe fn lock_window(h: *mut c_void) {
+    unsafe {
         // 1. Dark theme + Windows 11 rounded corners
         let dark: i32 = 1;
         let _ = DwmSetWindowAttribute(
@@ -85,9 +89,9 @@ pub fn init_locked_glass_window(cc: &eframe::CreationContext<'_>) {
             std::mem::size_of::<i32>() as u32,
         );
 
-        // 3. Strip resize border & maximize capability at Win32 style level
+        // 2. Strip resize border & maximize capability at Win32 style level
         let style = GetWindowLongPtrW(h, GWL_STYLE);
-        let locked_style = style & !WS_THICKFRAME & !WS_MAXIMIZEBOX & !WS_CAPTION;
+        let locked_style = style & !FRAME_STYLES;
         if locked_style != style {
             let _ = SetWindowLongPtrW(h, GWL_STYLE, locked_style);
         }
@@ -157,6 +161,8 @@ unsafe extern "system" fn locked_glass_wndproc(
     wparam: usize,
     lparam: isize,
 ) -> isize {
+    const WM_STYLECHANGING: u32 = 0x007C;
+    const WM_NCCALCSIZE: u32 = 0x0083;
     const WM_NCHITTEST: u32 = 0x0084;
     const WM_NCPAINT: u32 = 0x0085;
     const WM_NCACTIVATE: u32 = 0x0086;
@@ -169,6 +175,14 @@ unsafe extern "system" fn locked_glass_wndproc(
     const SC_MOVE_CAPTION: usize = 0xF012;
 
     match msg {
+        // winit puts the caption back when it shows or restores the window. The picture is then
+        // drawn below that caption, while the mouse is still measured from the top of the window.
+        WM_STYLECHANGING if wparam as i32 == GWL_STYLE && lparam != 0 => {
+            let change = unsafe { &mut *(lparam as *mut STYLESTRUCT) };
+            change.styleNew &= !(FRAME_STYLES as u32);
+        }
+        // Client area = entire window rect (no invisible border offset)
+        WM_NCCALCSIZE if wparam == 1 => return 0,
         // Force client hit-test everywhere so edge-drag resize is impossible
         WM_NCHITTEST => return HTCLIENT,
         WM_NCPAINT | WM_NCUAHDRAWCAPTION | WM_NCUAHDRAWFRAME => return 0,
@@ -189,4 +203,46 @@ unsafe extern "system" fn locked_glass_wndproc(
         };
     }
     0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use windows_sys::Win32::Foundation::RECT;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        CreateWindowExW, DestroyWindow, GetClientRect, GetWindowRect,
+    };
+
+    #[test]
+    fn caption_put_back_by_the_window_library_does_not_shift_the_picture() {
+        let class: Vec<u16> = "STATIC\0".encode_utf16().collect();
+        let framed = WS_CAPTION | WS_THICKFRAME;
+        unsafe {
+            let window = CreateWindowExW(
+                0,
+                class.as_ptr(),
+                std::ptr::null(),
+                framed as u32,
+                0,
+                0,
+                500,
+                410,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null(),
+            );
+            assert!(!window.is_null());
+            lock_window(window);
+            SetWindowLongPtrW(window, GWL_STYLE, framed);
+            assert_eq!(GetWindowLongPtrW(window, GWL_STYLE) & FRAME_STYLES, 0);
+
+            let (mut outer, mut inner) = (RECT::default(), RECT::default());
+            GetWindowRect(window, &mut outer);
+            GetClientRect(window, &mut inner);
+            assert_eq!(inner.right, outer.right - outer.left);
+            assert_eq!(inner.bottom, outer.bottom - outer.top);
+            DestroyWindow(window);
+        }
+    }
 }

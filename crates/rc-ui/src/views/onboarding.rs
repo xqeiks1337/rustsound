@@ -96,6 +96,18 @@ pub fn detect_system_ram_gb() -> u64 {
             return (st.ull_total_phys + (512 * 1024 * 1024)) / (1024 * 1024 * 1024);
         }
     }
+    #[cfg(target_os = "linux")]
+    {
+        if let Ok(meminfo) = std::fs::read_to_string("/proc/meminfo") {
+            for line in meminfo.lines() {
+                if let Some(rest) = line.strip_prefix("MemTotal:")
+                    && let Some(kb) = rest.split_whitespace().next().and_then(|s| s.parse::<u64>().ok())
+                {
+                    return (kb + 512 * 1024) / (1024 * 1024);
+                }
+            }
+        }
+    }
     0
 }
 
@@ -177,10 +189,19 @@ pub fn render_onboarding_screen(
                 ));
                 ui.add_space(10.0);
                 ui.label(txt_reg(
-                    loc(
-                        "A desktop SoundCloud player for Windows.",
-                        "Плеер SoundCloud для Windows.",
-                    ),
+                    if cfg!(target_os = "windows") {
+                        loc(
+                            "A desktop SoundCloud player for Windows.",
+                            "Плеер SoundCloud для Windows.",
+                        )
+                    } else if cfg!(target_os = "linux") {
+                        loc(
+                            "A desktop SoundCloud player for Linux.",
+                            "Плеер SoundCloud для Linux.",
+                        )
+                    } else {
+                        loc("A desktop SoundCloud player.", "Настольный плеер SoundCloud.")
+                    },
                     14.5,
                     Color32::from_rgb(168, 174, 188),
                 ));
@@ -239,7 +260,11 @@ pub fn render_onboarding_screen(
                         "Classic",
                         loc("Full visual quality", "Максимум графики"),
                         &[
-                            loc("• DX12 Glass & DWM Acrylic", "• DX12 стекло и DWM Acrylic"),
+                            if cfg!(target_os = "windows") {
+                                loc("• DX12 Glass & DWM Acrylic", "• DX12 стекло и DWM Acrylic")
+                            } else {
+                                loc("• GPU Glass & blur", "• GPU-стекло и размытие")
+                            },
                             loc("• 60 FPS smooth animations", "• Плавные анимации 60 FPS"),
                             loc("• HD covers up to 640px", "• HD-обложки до 640px"),
                         ],
@@ -371,7 +396,11 @@ pub fn render_onboarding_screen(
                         if st.selected_profile.is_lite() {
                             loc("Matte presets (no blur)", "Матовые пресеты (без blur)")
                         } else {
-                            loc("DX12 Glass + 10 presets", "DX12 стекло + 10 пресетов")
+                            if cfg!(target_os = "windows") {
+                                loc("DX12 Glass + 10 presets", "DX12 стекло + 10 пресетов")
+                            } else {
+                                loc("GPU Glass + 10 presets", "GPU-стекло + 10 пресетов")
+                            }
                         },
                         Color32::from_rgb(24, 28, 42),
                         Color32::from_rgb(120, 170, 255),

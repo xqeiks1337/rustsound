@@ -274,6 +274,19 @@ fn run_with_deadline(cmd: &mut Command, name: &str) -> Result<std::process::Exit
     }
 }
 
+fn is_main_window(hwnd: windows_sys::Win32::Foundation::HWND) -> bool {
+    let mut title = [0u16; 16];
+    let len = unsafe {
+        windows_sys::Win32::UI::WindowsAndMessaging::GetWindowTextW(
+            hwnd,
+            title.as_mut_ptr(),
+            title.len() as i32,
+        )
+    };
+    let title = String::from_utf16_lossy(&title[..len.max(0) as usize]);
+    matches!(title.as_str(), "Rustsound" | "Rustcloud")
+}
+
 fn stop_running_rustsound(install_dir: &Path) -> Result<()> {
     use std::collections::HashSet;
     use std::ffi::OsString;
@@ -380,7 +393,9 @@ fn stop_running_rustsound(install_dir: &Path) -> Result<()> {
         unsafe {
             GetWindowThreadProcessId(hwnd, &mut wnd_pid);
         }
-        if pids.contains(&wnd_pid) {
+        // Only the main window may get WM_CLOSE. The process also owns hidden helper windows of
+        // the event loop; closing those leaves the app running but unable to exit.
+        if pids.contains(&wnd_pid) && is_main_window(hwnd) {
             unsafe {
                 let _ = PostMessageW(hwnd, WM_CLOSE, 0, 0);
             }
@@ -395,7 +410,8 @@ fn stop_running_rustsound(install_dir: &Path) -> Result<()> {
         );
     }
 
-    let deadline = Instant::now() + Duration::from_millis(3500);
+    // The app first saves its queue and position, which can take a few seconds on a busy disk.
+    let deadline = Instant::now() + Duration::from_secs(10);
     for (pid, handle) in &matched {
         let remaining = deadline
             .saturating_duration_since(Instant::now())

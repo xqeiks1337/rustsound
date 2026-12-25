@@ -1,6 +1,6 @@
-mod linked_player;
 mod classic_mode;
 mod glass_mode;
+mod linked_player;
 mod overlays;
 mod player_bars;
 
@@ -19,13 +19,9 @@ use crate::gpu_glass::{
     GlassBackdropCallback, GlassGpuResources, GlassUniforms, PendingBackdropUpload,
 };
 use crate::i18n::{LanguageSetting, init_language, loc, tr};
-use crate::icons::{
-    Icon, draw_brand_logo, draw_icon, rustsound_wordmark_job,
-};
+use crate::icons::{Icon, draw_brand_logo, draw_icon, rustsound_wordmark_job};
 use crate::images::ImageStore;
-use crate::kit::{
-    circle_play_btn, icon_btn, pill_btn, sc_scrubber, sc_search_box, sleek_slider,
-};
+use crate::kit::{circle_play_btn, icon_btn, pill_btn, sc_scrubber, sc_search_box, sleek_slider};
 use crate::layout::{
     ActiveNavDrag, ActivePanelDrag, DockEdge, GlassBackgroundMode, GlassLayoutState, PanelKind,
     ResizeEdge, detect_drop_edge, paint_drop_zones,
@@ -70,12 +66,300 @@ use tokio::runtime::Runtime;
 
 pub use rc_ui_core::{TrayCommand, TrayMenuSnapshot};
 
+const SPLASH_W: f32 = 460.0;
+const SPLASH_H: f32 = 300.0;
+const SPLASH_MIN_SECS: f32 = 0.55;
+const SPLASH_MAX_SECS: f32 = 3.5;
+const SPLASH_EXPAND_SECS: f32 = 0.34;
+
+/// Smooth minimalist rotating circular ring spinner (orange -> white leading arc) for startup splash.
+fn draw_splash_spinner(
+    painter: &egui::Painter,
+    center: Pos2,
+    radius: f32,
+    stroke_w: f32,
+    elapsed: f32,
+    alpha: f32,
+) {
+    let a = alpha.clamp(0.0, 1.0);
+    // Subtle full background ring
+    painter.circle_stroke(
+        center,
+        radius,
+        Stroke::new(
+            stroke_w,
+            Color32::from_rgba_unmultiplied(255, 255, 255, (26.0 * a).round() as u8),
+        ),
+    );
+    // Smoothly rotating breathing arc (110..230 deg, ~1.15 rev/s)
+    let head = elapsed * std::f32::consts::TAU * 1.15 - std::f32::consts::FRAC_PI_2;
+    let arc_len = (170.0 + 60.0 * (elapsed * 2.1).sin()).to_radians();
+    let tail = head - arc_len;
+    const SEGS: usize = 28;
+    for i in 0..SEGS {
+        let t0 = i as f32 / SEGS as f32;
+        let t1 = (i + 1) as f32 / SEGS as f32;
+        let ang0 = tail + arc_len * t0;
+        let ang1 = tail + arc_len * t1;
+        let p0 = Pos2::new(center.x + radius * ang0.cos(), center.y + radius * ang0.sin());
+        let p1 = Pos2::new(center.x + radius * ang1.cos(), center.y + radius * ang1.sin());
+        // Gradient from translucent brand orange at the tail to crisp pure white at the leading head
+        let tm = t1.powf(1.35);
+        let r = (255.0_f32).round() as u8;
+        let g = (118.0 + (255.0 - 118.0) * tm).round() as u8;
+        let b = (56.0 + (255.0 - 56.0) * tm).round() as u8;
+        let seg_a = ((0.14 + 0.86 * t1) * 255.0 * a).round() as u8;
+        painter.line_segment(
+            [p0, p1],
+            Stroke::new(stroke_w, Color32::from_rgba_unmultiplied(r, g, b, seg_a)),
+        );
+    }
+    let cap_r = stroke_w * 0.5;
+    painter.circle_filled(
+        Pos2::new(center.x + radius * head.cos(), center.y + radius * head.sin()),
+        cap_r,
+        Color32::from_rgba_unmultiplied(255, 255, 255, (255.0 * a).round() as u8),
+    );
+    painter.circle_filled(
+        Pos2::new(center.x + radius * tail.cos(), center.y + radius * tail.sin()),
+        cap_r,
+        Color32::from_rgba_unmultiplied(255, 118, 56, (36.0 * a).round() as u8),
+    );
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum SplashPhase {
-    /// Wait until the first actual rendered frame before starting the 280ms reveal transition.
-    WaitingFirstFrame,
-    Revealing,
+    /// Compact centered 460×300 splash waiting for mixes/feed/likes (min 0.55s, max 3.5s).
+    WaitingData {
+        started_at: std::time::Instant,
+    },
+    /// Smooth centered window expansion from 460×300 to the full saved main window size.
+    Expanding {
+        started_at: std::time::Instant,
+        origin_started_at: std::time::Instant,
+        from_rect: [i32; 4],
+        to_rect: [i32; 4],
+        last_set: [i32; 4],
+    },
     Done,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_splash_screen(
+    ui: &mut Ui,
+    ctx: &Context,
+    hwnd: isize,
+    elapsed: f32,
+    _progress: f32,
+    status: &str,
+    failed: bool,
+    alpha: f32,
+    corner_radius: f32,
+    show_chrome: bool,
+    allow_drag: bool,
+) {
+    if alpha <= 0.005 {
+        return;
+    }
+    let rect = ctx.content_rect();
+    let center = rect.center();
+    let a = alpha.clamp(0.0, 1.0);
+    let corner = corner_radius.clamp(0.0, 32.0);
+    let painter = ui.painter();
+
+    // Base obsidian glass surface filling the entire splash window
+    let bg = Color32::from_rgba_unmultiplied(13, 15, 20, (252.0 * a).round() as u8);
+    painter.rect_filled(rect, corner, bg);
+
+    // Subtle warm radial glow behind the logo (clean editorial light, zero neon clutter)
+    let enter = (elapsed / 0.45).clamp(0.0, 1.0);
+    let ease_enter = 1.0 - (1.0 - enter).powi(3);
+    crate::icons::draw_smooth_radial_glow(
+        ctx,
+        painter,
+        center - Vec2::new(0.0, 34.0),
+        124.0 + 18.0 * ease_enter,
+        if failed {
+            Color32::from_rgb(235, 86, 94)
+        } else {
+            Color32::from_rgb(255, 118, 56)
+        },
+        0.15 * ease_enter * a,
+    );
+    crate::icons::draw_smooth_radial_glow(
+        ctx,
+        painter,
+        center - Vec2::new(0.0, 36.0),
+        68.0,
+        Color32::WHITE,
+        0.07 * ease_enter * a,
+    );
+
+    if show_chrome || corner > 0.5 {
+        painter.rect_stroke(
+            rect.shrink(0.5),
+            CornerRadius::same(corner.round() as u8),
+            Stroke::new(
+                1.0,
+                Color32::from_rgba_unmultiplied(255, 255, 255, (30.0 * a).round() as u8),
+            ),
+            StrokeKind::Inside,
+        );
+    }
+
+    // Crisp logo with smooth entrance scale and gentle breathing motion
+    let breathe = 1.0 + 0.016 * (elapsed * 2.4).sin();
+    let logo_scale = (0.88 + 0.12 * ease_enter) * breathe;
+    let logo_w = 96.0 * logo_scale;
+    let logo_h = 65.0 * logo_scale;
+    let logo_rect = Rect::from_center_size(
+        center - Vec2::new(0.0, 44.0 - (1.0 - ease_enter) * 8.0),
+        Vec2::new(logo_w, logo_h),
+    );
+    draw_brand_logo(
+        ctx,
+        painter,
+        logo_rect,
+        Color32::from_rgba_unmultiplied(255, 255, 255, (255.0 * a * ease_enter).round() as u8),
+    );
+
+    // Proportional font is guaranteed available both before and after install_fonts() warmup.
+    let title_alpha = (255.0 * a * ((elapsed - 0.06) / 0.32).clamp(0.0, 1.0)).round() as u8;
+    painter.text(
+        center + Vec2::new(0.0, 14.0),
+        Align2::CENTER_CENTER,
+        "Rustsound",
+        egui::FontId::proportional(24.0),
+        Color32::from_rgba_unmultiplied(255, 255, 255, title_alpha),
+    );
+
+    if failed {
+        painter.text(
+            center + Vec2::new(0.0, 52.0),
+            Align2::CENTER_CENTER,
+            loc(
+                "Could not open library. Please restart the app.",
+                "Не удалось открыть библиотеку. Перезапусти приложение.",
+            ),
+            egui::FontId::proportional(12.5),
+            Color32::from_rgba_unmultiplied(255, 118, 72, (255.0 * a).round() as u8),
+        );
+    } else {
+        // Minimalist rotating circular arc loader (no horizontal progress bar)
+        draw_splash_spinner(
+            painter,
+            center + Vec2::new(0.0, 50.0),
+            14.0,
+            2.6,
+            elapsed,
+            a,
+        );
+
+        // Dynamic loading status caption
+        painter.text(
+            center + Vec2::new(0.0, 80.0),
+            Align2::CENTER_CENTER,
+            status,
+            egui::FontId::proportional(11.5),
+            Color32::from_rgba_unmultiplied(166, 172, 188, (230.0 * a).round() as u8),
+        );
+
+        // Subtle version stamp at bottom center
+        painter.text(
+            Pos2::new(center.x, rect.bottom() - 22.0),
+            Align2::CENTER_CENTER,
+            format!("v{}", crate::views::whats_new::APP_VERSION),
+            egui::FontId::proportional(10.5),
+            Color32::from_rgba_unmultiplied(116, 122, 138, (185.0 * a).round() as u8),
+        );
+    }
+
+    if show_chrome && a > 0.35 {
+        let close_r = Rect::from_min_size(
+            Pos2::new(rect.right() - 40.0, rect.top() + 12.0),
+            Vec2::splat(28.0),
+        );
+        let close_resp = ui.interact(close_r, Id::unique("splash_close_x"), Sense::click());
+        if close_resp.hovered() {
+            painter.rect_filled(
+                close_r,
+                CornerRadius::same(8),
+                Color32::from_rgba_unmultiplied(255, 255, 255, (26.0 * a).round() as u8),
+            );
+            ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+        }
+        draw_icon(
+            painter,
+            close_r.shrink(8.0),
+            Icon::Close,
+            Color32::from_rgba_unmultiplied(
+                if close_resp.hovered() { 255 } else { 172 },
+                if close_resp.hovered() { 255 } else { 178 },
+                if close_resp.hovered() { 255 } else { 192 },
+                (235.0 * a).round() as u8,
+            ),
+        );
+        if close_resp.clicked() {
+            ctx.send_viewport_cmd(ViewportCommand::Close);
+            return;
+        }
+        if allow_drag && !close_resp.hovered() {
+            let drag = ui.interact(rect, Id::unique("splash_drag_area"), Sense::drag());
+            if drag.drag_started_by(egui::PointerButton::Primary) {
+                crate::win_dwm::start_window_drag(hwnd, ctx);
+            }
+        }
+    }
+}
+
+fn paint_splash_expand_veil(
+    ctx: &Context,
+    hwnd: isize,
+    splash_expand_overlay: Option<(f32, f32, f32)>,
+) {
+    if let Some((el, veil_alpha, corner_r)) = splash_expand_overlay {
+        egui::Area::new(Id::unique("splash_expand_veil"))
+            .order(Order::Tooltip)
+            .fixed_pos(ctx.content_rect().min)
+            .interactable(false)
+            .show(ctx, |ui| {
+                ui.allocate_rect(ctx.content_rect(), Sense::hover());
+                draw_splash_screen(
+                    ui,
+                    ctx,
+                    hwnd,
+                    el,
+                    1.0,
+                    loc("Ready", "Готово"),
+                    false,
+                    veil_alpha,
+                    corner_r,
+                    false,
+                    false,
+                );
+            });
+    }
+}
+
+fn target_main_window_rect(hwnd: isize, saved_size: Vec2, ppp: f32) -> [i32; 4] {
+    let scale = ppp.max(0.5);
+    if let Some([wl, wt, ww, wh]) = crate::win_dwm::monitor_work_area_physical(hwnd) {
+        let work_w = (ww as f32 / scale).max(600.0);
+        let work_h = (wh as f32 / scale).max(480.0);
+        let min_w = (work_w - 24.0).clamp(560.0, 960.0);
+        let min_h = (work_h - 32.0).clamp(460.0, 640.0);
+        let logical_w = saved_size.x.clamp(min_w, (work_w - 16.0).max(min_w));
+        let logical_h = saved_size.y.clamp(min_h, (work_h - 24.0).max(min_h));
+        let pw = (logical_w * scale).round() as i32;
+        let ph = (logical_h * scale).round() as i32;
+        let x = wl + (ww - pw) / 2;
+        let y = wt + (wh - ph) / 2;
+        [x, y, pw, ph]
+    } else {
+        let pw = (saved_size.x.clamp(680.0, 1920.0) * scale).round() as i32;
+        let ph = (saved_size.y.clamp(540.0, 1200.0) * scale).round() as i32;
+        [100, 100, pw, ph]
+    }
 }
 
 pub struct RustsoundApp {
@@ -96,22 +380,29 @@ pub struct RustsoundApp {
     sleep_timer_anchor: Option<Rect>,
     close_ask_open: bool,
     discord_enabled: bool,
+    lyric_editor: Option<crate::lyric_editor::Editor>,
     mini_mode: bool,
     saved_normal_size: Vec2,
     last_dwm_backdrop: Option<DwmBackdrop>,
     floating_player_region: Option<[i32; 9]>,
-    safe_mode: bool,
-    linked_player_visible: bool,
+    linked_player_hwnd: isize,
     linked_player_created: bool,
     linked_player_styled: bool,
-    linked_player_hwnd: isize,
+    linked_player_shown: bool,
+    linked_capsule_active: bool,
+    linked_capsule_drag: Option<crate::layout::LinkedCapsuleSide>,
+    linked_player_last_size: Option<Vec2>,
+    safe_mode: bool,
+    has_alpha_compositing: bool,
     glass_gpu_enabled: bool,
     glass_gpu_slot: Arc<Mutex<Option<PendingBackdropUpload>>>,
     last_font_key: (UiMode, FontPreset, Option<String>),
+    last_style_key: Option<(bool, bool)>,
     smooth_accent: [f32; 4],
     smooth_bass: f32,
     splash_phase: SplashPhase,
     splash_reveal_veil: f32,
+    splash_smooth_progress: f32,
     anims: TransitionManager,
     perf: rc_ui_core::perf::PerfTelemetry,
     gpu_adapter_info: String,
@@ -149,24 +440,32 @@ pub struct RustsoundApp {
 
 fn trace_boot(label: &'static str) {
     static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    if !*ENABLED.get_or_init(|| std::env::var_os("RUSTSOUND_STARTUP_TRACE").is_some()) { return; }
+    if !*ENABLED.get_or_init(|| std::env::var_os("RUSTSOUND_STARTUP_TRACE").is_some()) {
+        return;
+    }
     use std::io::Write;
     static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
     let elapsed = START.get_or_init(std::time::Instant::now).elapsed();
     static COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
     if COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 70
-        && let Ok(mut log) = std::fs::OpenOptions::new().append(true).create(true).open(std::env::temp_dir().join("Rustsound-Timing.log")) {
-        let _ = writeln!(log,"{} {label}",elapsed.as_millis());
+        && let Ok(mut log) = std::fs::OpenOptions::new()
+            .append(true)
+            .create(true)
+            .open(std::env::temp_dir().join("Rustsound-Timing.log"))
+    {
+        let _ = writeln!(log, "{} {label}", elapsed.as_millis());
     }
 }
 
-type FinishStartup = Box<dyn FnOnce(isize, u32, String) -> RustsoundApp + Send>;
+type FinishStartup = Box<dyn FnOnce(isize, u32, String, bool) -> RustsoundApp + Send>;
 
 struct StartingApp {
     rx: Receiver<anyhow::Result<FinishStartup>>,
     hwnd: isize,
     monitor_hz: u32,
     gpu_adapter_info: String,
+    has_alpha_compositing: bool,
+    safe_mode: bool,
     ready: Option<RustsoundApp>,
     failed: bool,
     warmup: bool,
@@ -182,53 +481,75 @@ impl eframe::App for StartingApp {
                 Ok(Ok(finish)) => {
                     trace_boot("finish");
                     self.warmup = true;
-                    self.ready = Some(finish(self.hwnd, self.monitor_hz, std::mem::take(&mut self.gpu_adapter_info)));
+                    let mut app = finish(
+                        self.hwnd,
+                        self.monitor_hz,
+                        std::mem::take(&mut self.gpu_adapter_info),
+                        self.has_alpha_compositing,
+                    );
+                    if let Some(started) = self.shown
+                        && matches!(app.splash_phase, SplashPhase::WaitingData { .. })
+                    {
+                        app.splash_phase = SplashPhase::WaitingData {
+                            started_at: started,
+                        };
+                    }
+                    self.ready = Some(app);
                     ctx.request_repaint();
                 }
                 Err(std::sync::mpsc::TryRecvError::Empty) => (),
                 _ => self.failed = true,
             }
         }
-        if let Some(app) = &mut self.ready { app.logic(ctx, frame); } else if !self.failed { ctx.request_repaint_after(std::time::Duration::from_millis(32)); }
+        if let Some(app) = &mut self.ready {
+            app.logic(ctx, frame);
+        } else if !self.failed {
+            ctx.request_repaint_after(std::time::Duration::from_millis(32));
+        }
     }
 
     fn ui(&mut self, ui: &mut Ui, frame: &mut eframe::Frame) {
         // set_fonts is applied on the next pass. Let egui finish the current
         // pass with its default font before rendering named font families.
-        if !std::mem::take(&mut self.warmup) && let Some(app) = &mut self.ready {
+        if !std::mem::take(&mut self.warmup)
+            && let Some(app) = &mut self.ready
+        {
             return app.ui(ui, frame);
         }
         let ctx = ui.ctx().clone();
-        let rect = ui.max_rect();
-        let center = rect.center();
-        let card = Rect::from_center_size(center,Vec2::splat(238.0));
-        ui.painter().rect_filled(card, 24.0, Color32::from_rgb(17,19,24));
-        let elapsed = self.shown.get_or_insert_with(std::time::Instant::now).elapsed().as_secs_f32();
-        let size = 84.0 + 8.0 * (elapsed*4.0).min(1.0);
-        draw_brand_logo(&ctx,ui.painter(),Rect::from_center_size(center-Vec2::new(0.0,39.0),Vec2::splat(size)),Color32::WHITE);
-        ui.painter().text(center+Vec2::new(0.0,23.0),Align2::CENTER_CENTER,"Rustsound",egui::FontId::proportional(27.0),Color32::WHITE);
-        if self.failed {
-            ui.painter().text(center + Vec2::new(0.0, 40.0), Align2::CENTER_CENTER, "Не удалось открыть библиотеку. Перезапусти приложение.", egui::FontId::proportional(14.0), SC_ORANGE);
-        } else {
-            let time = ctx.input(|i| i.time) as f32;
-            for k in -4..=4 {
-                let x = k as f32;
-                let h = 9.0 + 5.0 * (time * 6.0 - x * 0.75).sin();
-                let bar = Rect::from_center_size(center + Vec2::new(6.0*x, 72.0),Vec2::new(3.0,h*2.0));
-                ui.painter().rect_filled(bar, 2.0, SC_ORANGE);
-            }
+        let elapsed = self
+            .shown
+            .get_or_insert_with(std::time::Instant::now)
+            .elapsed()
+            .as_secs_f32();
+        let progress = (0.12 + 0.16 * (1.0 - (-elapsed * 1.6).exp())).clamp(0.10, 0.28);
+        draw_splash_screen(
+            ui,
+            &ctx,
+            self.hwnd,
+            elapsed,
+            progress,
+            loc("Connecting to library…", "Подключение к библиотеке…"),
+            self.failed,
+            1.0,
+            if self.safe_mode { 0.0 } else { 22.0 },
+            true,
+            true,
+        );
+        if !self.failed {
             ctx.request_repaint_after(std::time::Duration::from_millis(16));
-        }
-        if ui.put(Rect::from_min_size(card.right_top() - Vec2::new(40.0,-8.0),Vec2::splat(32.0)), egui::Button::new("×")).clicked() {
-            ctx.send_viewport_cmd(ViewportCommand::Close);
         }
     }
 
-    fn clear_color(&self, visuals: &egui::Visuals) -> [f32;4] {
-        self.ready.as_ref().map_or([0.0;4], |a| a.clear_color(visuals))
+    fn clear_color(&self, visuals: &egui::Visuals) -> [f32; 4] {
+        self.ready
+            .as_ref()
+            .map_or([0.0; 4], |a| a.clear_color(visuals))
     }
     fn on_exit(&mut self) {
-        if let Some(app) = &mut self.ready { app.on_exit(); }
+        if let Some(app) = &mut self.ready {
+            app.on_exit();
+        }
     }
 }
 
@@ -252,6 +573,24 @@ impl RustsoundApp {
         let hwnd = crate::win_dwm::extract_hwnd(cc);
         crate::win_dwm::init_window_dwm(hwnd);
         let monitor_hz = crate::win_dwm::monitor_refresh_hz(hwnd);
+        let has_alpha_compositing = !safe_mode
+            && cc.wgpu_render_state.as_ref().is_some_and(|rs| {
+                #[cfg(target_os = "windows")]
+                {
+                    rs.adapter.get_info().backend == egui_wgpu::wgpu::Backend::Dx12
+                }
+                #[cfg(target_os = "linux")]
+                {
+                    let _ = rs;
+                    std::env::var_os("WAYLAND_DISPLAY").is_some()
+                        || crate::platform::has_x11_compositor()
+                }
+                #[cfg(not(any(target_os = "windows", target_os = "linux")))]
+                {
+                    let _ = rs;
+                    false
+                }
+            });
         let gpu_adapter_info = cc
             .wgpu_render_state
             .as_ref()
@@ -260,7 +599,13 @@ impl RustsoundApp {
                 format!("{} ({:?}, {})", info.name, info.backend, info.driver_info)
             })
             .unwrap_or_else(|| "Software / Unknown".to_string());
-        Ok(Self::prepare(cc.egui_ctx.clone(), tray_rx, tray_snapshot, safe_mode, preopened_storage)?(hwnd, monitor_hz, gpu_adapter_info))
+        Ok(Self::prepare(
+            cc.egui_ctx.clone(),
+            tray_rx,
+            tray_snapshot,
+            safe_mode,
+            preopened_storage,
+        )?(hwnd, monitor_hz, gpu_adapter_info, has_alpha_compositing))
     }
 
     pub fn launch(
@@ -273,6 +618,24 @@ impl RustsoundApp {
         let hwnd = crate::win_dwm::extract_hwnd(cc);
         crate::win_dwm::init_window_dwm(hwnd);
         let monitor_hz = crate::win_dwm::monitor_refresh_hz(hwnd);
+        let has_alpha_compositing = !safe_mode
+            && cc.wgpu_render_state.as_ref().is_some_and(|rs| {
+                #[cfg(target_os = "windows")]
+                {
+                    rs.adapter.get_info().backend == egui_wgpu::wgpu::Backend::Dx12
+                }
+                #[cfg(target_os = "linux")]
+                {
+                    let _ = rs;
+                    std::env::var_os("WAYLAND_DISPLAY").is_some()
+                        || crate::platform::has_x11_compositor()
+                }
+                #[cfg(not(any(target_os = "windows", target_os = "linux")))]
+                {
+                    let _ = rs;
+                    false
+                }
+            });
         let gpu_adapter_info = cc
             .wgpu_render_state
             .as_ref()
@@ -283,14 +646,31 @@ impl RustsoundApp {
             .unwrap_or_else(|| "Software / Unknown".to_string());
         let ctx = cc.egui_ctx.clone();
         let (tx, rx) = std::sync::mpsc::channel();
-        std::thread::Builder::new().name("rustsound-startup".into()).spawn(move || {
-            trace_boot("worker");
-            let result = Self::prepare(ctx.clone(), tray_rx, tray_snapshot, safe_mode, preopened_storage);
-            let _ = tx.send(result);
-            ctx.request_repaint();
-        })?;
+        std::thread::Builder::new()
+            .name("rustsound-startup".into())
+            .spawn(move || {
+                trace_boot("worker");
+                let result = Self::prepare(
+                    ctx.clone(),
+                    tray_rx,
+                    tray_snapshot,
+                    safe_mode,
+                    preopened_storage,
+                );
+                let _ = tx.send(result);
+                ctx.request_repaint();
+            })?;
         Ok(Box::new(StartingApp {
-            rx, hwnd, monitor_hz, gpu_adapter_info, ready: None, failed: false, warmup: false, shown: None,
+            rx,
+            hwnd,
+            monitor_hz,
+            gpu_adapter_info,
+            has_alpha_compositing,
+            safe_mode,
+            ready: None,
+            failed: false,
+            warmup: false,
+            shown: None,
         }))
     }
 
@@ -302,9 +682,12 @@ impl RustsoundApp {
         preopened_storage: Option<Arc<Storage>>,
     ) -> anyhow::Result<FinishStartup> {
         let perf = rc_ui_core::perf::PerfTelemetry::new();
+        let workers = std::thread::available_parallelism()
+            .map(|n| n.get().clamp(2, 4))
+            .unwrap_or(2);
         let rt = tokio::runtime::Builder::new_multi_thread()
             .enable_all()
-            .worker_threads(2)
+            .worker_threads(workers)
             .build()?;
 
         let t_storage = std::time::Instant::now();
@@ -370,9 +753,16 @@ impl RustsoundApp {
         let api = SoundCloudApi::new(net.clone(), storage.clone());
         let audio = AudioEngine::new(rt.handle().clone(), api.clone(), dsp_cfg, discord_enabled);
         let mut hub = DataHub::new(rt.handle().clone(), api.clone());
+        hub.attach_perf(perf.clone());
         audio.set_auto_skip_errors(hub.prefs.auto_skip_errors);
         audio.set_pause_on_device_disconnect(hub.prefs.pause_on_device_disconnect);
         hub.attach_egui_ctx(ctx.clone());
+        {
+            let api_meta = api.clone();
+            rt.handle().spawn(async move {
+                let _ = api_meta.ensure_client_meta_fresh().await;
+            });
+        }
         let last_seen_ver: String = storage.get_json("last_seen_version_v1").unwrap_or_default();
         if hub.prefs.onboarding_done && last_seen_ver != crate::views::whats_new::APP_VERSION {
             hub.show_whats_new = true;
@@ -393,11 +783,6 @@ impl RustsoundApp {
             }
         }
         let onboarding = OnboardingState::new(hub.prefs.performance_profile);
-        let pixels = (92.0 * ctx.pixels_per_point()).ceil() as u32;
-        let _ = crate::icons::get_brand_logo_texture(&ctx, 32, 23);
-        if pixels > 96 {
-            let _ = crate::icons::get_brand_logo_texture(&ctx, pixels, pixels);
-        }
 
         if net_cfg.keep_local_bridge_running {
             let net_cl = net.clone();
@@ -414,10 +799,11 @@ impl RustsoundApp {
         let gpu_backdrop_slot: Arc<Mutex<Option<PendingBackdropUpload>>> =
             Arc::new(Mutex::new(None));
 
-        Ok(Box::new(move |hwnd, monitor_hz, gpu_adapter_info| {
+        Ok(Box::new(move |hwnd, monitor_hz, gpu_adapter_info, has_alpha_compositing| {
             trace_boot("smtc");
             audio.attach_windows_smtc(hwnd);
 
+            let wp_cache_dir = api.storage().paths().artwork_cache.join("wallpapers");
             let mut images = ImageStore::new(rt.handle().clone(), api, gpu_backdrop_slot.clone());
             images.set_profile(hub.prefs.performance_profile);
 
@@ -429,11 +815,7 @@ impl RustsoundApp {
             let initial_custom_path = theme.studio.custom_font_path.clone();
             trace_boot("fonts");
             let t_fonts = std::time::Instant::now();
-            install_fonts(
-                &ctx,
-                initial_font_preset,
-                initial_custom_path.as_deref(),
-            );
+            install_fonts(&ctx, initial_font_preset, initial_custom_path.as_deref());
             perf.mark_fonts_load_ms(t_fonts.elapsed().as_secs_f32() * 1000.0);
 
             let saved_win_size: [f32; 2] = storage
@@ -441,18 +823,24 @@ impl RustsoundApp {
                 .unwrap_or([1360.0, 840.0]);
             let ppp_init = ctx.pixels_per_point().max(1.0);
             let init_min = crate::win_dwm::adaptive_min_window_size(hwnd, ppp_init);
-            ctx
-                .send_viewport_cmd(ViewportCommand::MinInnerSize(Vec2::new(
-                    init_min[0],
-                    init_min[1],
-                )));
+            let start_minimized = std::env::args().any(|a| a == "--minimized");
             let anims_allowed = hub.prefs.animations_enabled
                 && hub.prefs.performance_profile != PerformanceProfile::UltraLite
                 && crate::win_dwm::window_animations_enabled();
-            let splash_phase = if anims_allowed {
-                SplashPhase::WaitingFirstFrame
-            } else {
+            let splash_phase = if start_minimized {
+                ctx.send_viewport_cmd(ViewportCommand::MinInnerSize(Vec2::new(
+                    init_min[0],
+                    init_min[1],
+                )));
                 SplashPhase::Done
+            } else {
+                // Keep min inner size compact while splash (460×300) waits for mixes/feed/likes.
+                ctx.send_viewport_cmd(ViewportCommand::MinInnerSize(Vec2::new(
+                    SPLASH_W, SPLASH_H,
+                )));
+                SplashPhase::WaitingData {
+                    started_at: std::time::Instant::now(),
+                }
             };
             let anims = TransitionManager::new(anims_allowed);
 
@@ -485,9 +873,12 @@ impl RustsoundApp {
                     theme.studio.font_preset,
                     theme.studio.custom_font_path.clone(),
                 ),
+                last_style_key: None,
                 theme,
                 tray_trimmed: false,
-                live_wallpaper: crate::live_wallpaper::LiveWallpaperPlayer::new(),
+                live_wallpaper: crate::live_wallpaper::LiveWallpaperPlayer::with_cache_dir(
+                    wp_cache_dir,
+                ),
                 studio_drawer: StudioDrawerState::default(),
                 dsp_open: false,
                 lyrics_open: false,
@@ -497,25 +888,31 @@ impl RustsoundApp {
                 sleep_timer_anchor: None,
                 close_ask_open: false,
                 discord_enabled,
+                lyric_editor: None,
                 mini_mode: false,
                 saved_normal_size: Vec2::new(saved_win_size[0], saved_win_size[1]),
                 last_dwm_backdrop: None,
                 floating_player_region: None,
-                safe_mode,
-                linked_player_visible: false,
+                linked_player_hwnd: 0,
                 linked_player_created: false,
                 linked_player_styled: false,
-                linked_player_hwnd: 0,
+                linked_player_shown: false,
+                linked_capsule_active: false,
+                linked_capsule_drag: None,
+                linked_player_last_size: None,
+                safe_mode,
+                has_alpha_compositing,
                 glass_gpu_enabled: false,
                 glass_gpu_slot: gpu_backdrop_slot,
                 smooth_accent: [1.0, 1.0, 1.0, 1.0],
                 smooth_bass: 0.0,
                 splash_phase,
-                splash_reveal_veil: if matches!(splash_phase, SplashPhase::WaitingFirstFrame) {
-                    1.0
-                } else {
+                splash_reveal_veil: if matches!(splash_phase, SplashPhase::Done) {
                     0.0
+                } else {
+                    1.0
                 },
+                splash_smooth_progress: 0.14,
                 anims,
                 perf,
                 gpu_adapter_info,
@@ -546,7 +943,9 @@ impl RustsoundApp {
                 cached_widget_lyrics: None,
                 last_work_min_size: Some(init_min),
                 cmd_palette: CommandPaletteState::default(),
-                startup_confirm_at: Some(std::time::Instant::now() + std::time::Duration::from_secs(5)),
+                startup_confirm_at: Some(
+                    std::time::Instant::now() + std::time::Duration::from_secs(5),
+                ),
                 close_flush: None,
                 close_flush_done: false,
             }
@@ -632,13 +1031,12 @@ impl RustsoundApp {
                 self.lyrics_show_versions = false;
                 self.cached_widget_lyrics = None;
             }
-            LyricsUiAction::GenerateLocalWhisper => {
-                if let Some(trk) = snap.current_track.clone() {
-                    self.hub.generate_local_whisper_lyrics(trk, &self.audio);
+            LyricsUiAction::Edit => {
+                if let Some(track) = &snap.current_track {
+                    self.lyric_editor = Some(crate::lyric_editor::Editor::open(
+                        &self.hub, track.id, snap.duration_secs,
+                    ));
                 }
-            }
-            LyricsUiAction::CancelLocalWhisper => {
-                self.hub.cancel_whisper();
             }
         }
     }
@@ -748,10 +1146,9 @@ impl RustsoundApp {
                 TrayCommand::PrevTrack => self.audio.prev_track(),
                 TrayCommand::TogglePlayPause => self.audio.toggle_play_pause(),
                 TrayCommand::NextTrack => self.audio.next_track(),
-                TrayCommand::LikeCurrentTrack => {
-                    if let Some(tr) = self.audio.current_track() {
-                        self.hub.toggle_like(&tr);
-                        self.hub.push_toast(format!("Лайк: {}", tr.title));
+                TrayCommand::LikeCurrentTrack(track_id) => {
+                    if let Some(track) = self.audio.current_track().filter(|t| t.id == track_id) {
+                        self.hub.toggle_like(&track);
                     }
                 }
                 TrayCommand::ToggleMiniPlayer => {
@@ -760,6 +1157,18 @@ impl RustsoundApp {
                     crate::win_dwm::restore_and_focus(self.hwnd);
                 }
                 TrayCommand::Quit => {
+                    ctx.send_viewport_cmd(ViewportCommand::Close);
+                }
+            }
+        }
+        for ev in self.audio.drain_media_ui_events() {
+            match ev {
+                rc_audio::MediaUiEvent::Raise => {
+                    ctx.send_viewport_cmd(ViewportCommand::Visible(true));
+                    ctx.send_viewport_cmd(ViewportCommand::Minimized(false));
+                    crate::win_dwm::restore_and_focus(self.hwnd);
+                }
+                rc_audio::MediaUiEvent::Quit => {
                     ctx.send_viewport_cmd(ViewportCommand::Close);
                 }
             }
@@ -808,14 +1217,8 @@ impl RustsoundApp {
                     });
             }
             GlobalHotkeyAction::LikeCurrentTrack => {
-                let lbl = hk.like_track_bind.label();
-                if let Some(tr) = self.audio.current_track() {
-                    self.hub.toggle_like(&tr);
-                    self.hub.push_toast(format!(
-                        "{} ({lbl}): {}",
-                        loc("Liked", "Лайк"),
-                        tr.title
-                    ));
+                if let Some(track) = self.audio.current_track() {
+                    self.hub.toggle_like(&track);
                 }
             }
             GlobalHotkeyAction::VolumeUp => {
@@ -1000,7 +1403,13 @@ impl RustsoundApp {
         }
     }
 
-    fn draw_dx12_glass_backdrop(&self, ctx: &Context, accent: Color32, is_auth: bool, screen: Rect) {
+    fn draw_dx12_glass_backdrop(
+        &self,
+        ctx: &Context,
+        accent: Color32,
+        is_auth: bool,
+        screen: Rect,
+    ) {
         if self.safe_mode || self.hub.prefs.performance_profile.is_lite() {
             return;
         }
@@ -1133,20 +1542,20 @@ impl RustsoundApp {
         }
         any_busy
     }
-
 }
 
 impl eframe::App for RustsoundApp {
     fn on_exit(&mut self) {
         self.live_wallpaper.stop();
-        self.hub.cancel_whisper();
         crate::win_dwm::unbind_linked_player(self.hwnd);
     }
 
     fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
-        if matches!(self.last_dwm_backdrop, Some(
-            DwmBackdrop::Transparent | DwmBackdrop::Acrylic | DwmBackdrop::Mica
-        )) {
+        // eframe applies clear_color to BOTH the main window and secondary viewports
+        // (linked player capsule, detached capsule, desktop widgets). Returning transparent
+        // whenever alpha compositing is enabled keeps secondary capsules free of black corners,
+        // while the main window paints an explicit opaque fill in all solid modes.
+        if !self.safe_mode {
             [0.0, 0.0, 0.0, 0.0]
         } else if self.theme.mode == UiMode::SoundCloudClassic
             && self.theme.classic_variant == ClassicVariant::Light
@@ -1168,6 +1577,10 @@ impl eframe::App for RustsoundApp {
     fn logic(&mut self, ctx: &Context, _frame: &mut eframe::Frame) {
         trace_boot("tray");
         self.poll_tray_commands(ctx);
+        if self.hub.pending_update_restart {
+            self.hub.pending_update_restart = false;
+            ctx.send_viewport_cmd(ViewportCommand::Close);
+        }
         if ctx.input(|i| i.viewport().close_requested()) && !self.close_flush_done {
             ctx.send_viewport_cmd(ViewportCommand::CancelClose);
             if self.close_flush.is_none() {
@@ -1182,7 +1595,11 @@ impl eframe::App for RustsoundApp {
                 });
             }
         }
-        if self.close_flush.as_ref().is_some_and(|rx| !matches!(rx.try_recv(), Err(std::sync::mpsc::TryRecvError::Empty))) {
+        if self
+            .close_flush
+            .as_ref()
+            .is_some_and(|rx| !matches!(rx.try_recv(), Err(std::sync::mpsc::TryRecvError::Empty)))
+        {
             self.close_flush = None;
             self.close_flush_done = true;
             ctx.send_viewport_cmd(ViewportCommand::Close);
@@ -1197,8 +1614,8 @@ impl eframe::App for RustsoundApp {
         let profile = self.hub.prefs.performance_profile;
 
         // Sync global animation settings immediately without losing state/queue.
-        self.anims.enabled = self.hub.prefs.animations_enabled
-            && profile != PerformanceProfile::UltraLite;
+        self.anims.enabled =
+            self.hub.prefs.animations_enabled && profile != PerformanceProfile::UltraLite;
         self.anims.speed = if self.theme.mode == UiMode::CustomGlassStudio {
             self.theme.studio.animation_speed.clamp(0.4, 2.5)
         } else {
@@ -1213,26 +1630,63 @@ impl eframe::App for RustsoundApp {
             self.recap_rx = None;
         }
 
-        // Only allocate/register the WGSL Glass backdrop pipeline when Glass Studio mode is actually active!
+        // Only allocate/register the WGSL Glass backdrop pipeline when the ambient track-cover
+        // shader is actually enabled (NOT in Classic, Acrylic, TransparentDesktop, or custom wallpaper!).
+        // Keep it registered across transient Zen (F11) / Mini (Ctrl+M) overlays to avoid DX12 shader
+        // pipeline recompile hitches, and always invalidate `active_backdrop_key` on state transitions.
         let main_hidden = crate::win_dwm::is_window_hidden_or_minimized(self.hwnd);
-        let use_glass_gpu = !main_hidden && !self.safe_mode
+        let use_glass_gpu = !main_hidden
+            && self.hub.prefs.onboarding_done
+            && matches!(self.hub.auth, AuthPhase::Authenticated(_))
+            && !self.safe_mode
             && !profile.is_lite()
-            && self.theme.mode == UiMode::CustomGlassStudio;
+            && self.theme.mode == UiMode::CustomGlassStudio
+            && self.glass_layout.background_mode == GlassBackgroundMode::Wallpaper
+            && self.theme.studio.custom_wallpaper.is_none()
+            && self.theme.studio.widgets.show_ambient_glow
+            && !self.game_mode.is_active();
         if self.glass_gpu_enabled != use_glass_gpu
             && let Some(render_state) = frame.wgpu_render_state()
         {
             if use_glass_gpu {
                 GlassGpuResources::register(render_state, self.glass_gpu_slot.clone());
+                self.images.invalidate_gpu_backdrop();
             } else {
                 self.glass_gpu_slot.lock().take();
-                render_state.renderer.write().callback_resources.remove::<GlassGpuResources>();
+                self.images.invalidate_gpu_backdrop();
+                render_state
+                    .renderer
+                    .write()
+                    .callback_resources
+                    .remove::<GlassGpuResources>();
             }
             self.glass_gpu_enabled = use_glass_gpu;
         }
-        ctx.all_styles_mut(|s| {
-            s.interaction.selectable_labels = false;
-            s.animation_time = if !self.anims.enabled { 0.0 } else { 0.14 };
-        });
+        let dark_mode = !(self.theme.mode == UiMode::SoundCloudClassic
+            && self.theme.classic_variant == ClassicVariant::Light
+            && matches!(self.hub.auth, AuthPhase::Authenticated(_)));
+        let style_key = (dark_mode, self.anims.enabled);
+        if self.last_style_key != Some(style_key) {
+            let mut visuals = if dark_mode {
+                egui::Visuals::dark()
+            } else {
+                egui::Visuals::light()
+            };
+            let neutral = if dark_mode {
+                Color32::WHITE
+            } else {
+                Color32::BLACK
+            };
+            visuals.selection.bg_fill = c32_with_alpha(neutral, 45);
+            visuals.selection.stroke = Stroke::new(1.0, c32_with_alpha(neutral, 140));
+            visuals.hyperlink_color = Color32::from_rgb(105, 159, 255);
+            ctx.set_visuals(visuals);
+            ctx.all_styles_mut(|s| {
+                s.interaction.selectable_labels = false;
+                s.animation_time = if !self.anims.enabled { 0.0 } else { 0.14 };
+            });
+            self.last_style_key = Some(style_key);
+        }
         ctx.data_mut(|d| d.insert_temp(egui::Id::unique("performance_profile"), profile));
 
         for tb_act in crate::win_dwm::drain_taskbar_actions() {
@@ -1245,7 +1699,16 @@ impl eframe::App for RustsoundApp {
         trace_boot("ipc");
         self.poll_ipc_open_url();
         trace_boot("poll");
+        let prev_like_alert_seq = self.hub.like_alert_seq;
         let has_more_inbox = self.hub.poll();
+        if self.hub.like_alert_seq != prev_like_alert_seq
+            && self.linked_capsule_active
+            && !main_hidden
+        {
+            // Surface like errors / DataDome challenge banners triggered from the floating capsule.
+            ctx.send_viewport_cmd_to(egui::ViewportId::ROOT, ViewportCommand::Focus);
+            ctx.request_repaint_of(egui::ViewportId::ROOT);
+        }
         self.hub.tick_play_all(&self.audio);
         if self
             .startup_confirm_at
@@ -1261,9 +1724,14 @@ impl eframe::App for RustsoundApp {
         self.hub.tick_live_search();
         trace_boot("audio");
         self.audio.poll_events();
-        self.handle_shortcuts(ctx);
+        if self.lyric_editor.is_none() {
+            self.handle_shortcuts(ctx);
+        }
         if !self.has_floating_player_strip() {
-            crate::win_dwm::clear_floating_player_region(self.hwnd, &mut self.floating_player_region);
+            crate::win_dwm::clear_floating_player_region(
+                self.hwnd,
+                &mut self.floating_player_region,
+            );
         }
 
         if ctx.input(|i| i.viewport().close_requested())
@@ -1289,8 +1757,7 @@ impl eframe::App for RustsoundApp {
             if self.last_work_min_size != Some(cur_min) {
                 self.last_work_min_size = Some(cur_min);
                 ctx.send_viewport_cmd(ViewportCommand::MinInnerSize(Vec2::new(
-                    cur_min[0],
-                    cur_min[1],
+                    cur_min[0], cur_min[1],
                 )));
             }
         }
@@ -1310,51 +1777,33 @@ impl eframe::App for RustsoundApp {
                 .current_track
                 .as_ref()
                 .is_some_and(|t| self.hub.liked_ids.contains(&t.id));
-            let acc = if self.theme.mode == UiMode::CustomGlassStudio {
-                let c = self.theme.studio.accent_color;
-                if c[0] > 235 && c[1] > 235 && c[2] > 235 {
-                    [255, 85, 0]
-                } else {
-                    [c[0], c[1], c[2]]
-                }
-            } else {
-                [255, 85, 0]
-            };
             let desired = TrayMenuSnapshot {
                 track_title: cur_title,
                 track_artist: cur_artist,
                 is_playing: snap.state.is_active(),
                 is_liked: cur_liked,
                 is_russian: crate::i18n::is_russian(),
-                accent_rgb: acc,
+                like_target: snap.current_track.as_ref()
+                    .filter(|t| self.hub.api.has_token() && t.id != 0 && !t.is_local() && !self.hub.is_like_pending(t.id))
+                    .map(|t| t.id),
             };
             let mut slot = self.tray_snapshot.lock();
             if *slot != desired {
                 *slot = desired;
             }
         }
-        let tb_prog = if snap.duration_secs > 0.5 {
-            (snap.position_secs / snap.duration_secs).clamp(0.0, 1.0)
-        } else {
-            0.0
-        };
         trace_boot("taskbar");
-        self.taskbar_progress.update(
-            snap.state.is_active(),
-            tb_prog as f32,
-            snap.current_track.is_some(),
-        );
+        // Прогресс-бар на иконке панели задач отключён
+        self.taskbar_progress.update(false, 0.0, false);
 
         trace_boot("widgets");
-        if main_hidden {
-            let _ = self.sync_linked_player(ctx, &snap, float_rgb_to_c32(self.smooth_accent), false);
-        }
-        let lyrics_track = if !main_hidden && (self.zen_mode || (self.lyrics_open && !self.mini_mode)) {
-            snap.current_track.as_ref()
-        } else {
-            None
-        };
-        self.hub.tick_automatic_lyrics(lyrics_track, &self.audio);
+        let lyrics_track =
+            if !main_hidden && (self.zen_mode || (self.lyrics_open && !self.mini_mode)) {
+                snap.current_track.as_ref()
+            } else {
+                None
+            };
+        self.hub.tick_automatic_lyrics(lyrics_track);
         let is_focused_early = ctx.input(|i| i.viewport().focused.unwrap_or(true));
         let detached_player_on = {
             let pc = self.glass_layout.panel(PanelKind::Player);
@@ -1365,7 +1814,9 @@ impl eframe::App for RustsoundApp {
             self.images.trim_ram_cache_if_needed();
         }
 
-        let gm_active = self.game_mode.tick(!main_hidden && is_focused_early);
+        let gm_active = self
+            .game_mode
+            .tick(!main_hidden && is_focused_early, snap.state.is_active());
         self.audio.set_game_mode(gm_active);
         if main_hidden {
             self.live_wallpaper.stop();
@@ -1374,7 +1825,8 @@ impl eframe::App for RustsoundApp {
         self.audio
             .set_low_memory_mode(main_hidden || gm_active || profile.is_lite());
         let hide_widgets = gm_active && self.game_mode.config.hide_widgets_in_game;
-        let visualizer_visible = profile != PerformanceProfile::UltraLite && snap.state.is_active()
+        let visualizer_visible = profile != PerformanceProfile::UltraLite
+            && snap.state.is_active()
             && ((self.desktop_widgets.visualizer.enabled && !hide_widgets)
                 || (!self.hub.prefs.performance_profile.is_lite()
                     && !main_hidden
@@ -1388,7 +1840,8 @@ impl eframe::App for RustsoundApp {
 
         // Render independent OS-level Desktop Widgets & Detached Player Capsule BEFORE early hidden-return
         // so they keep living on the desktop / screen even while the main Rustsound window is in tray!
-        if matches!(self.hub.auth, AuthPhase::Authenticated(_))
+        if matches!(self.splash_phase, SplashPhase::Done)
+            && matches!(self.hub.auth, AuthPhase::Authenticated(_))
             && (widgets_active || detached_player_on)
         {
             ctx.data_mut(|data| {
@@ -1475,6 +1928,16 @@ impl eframe::App for RustsoundApp {
         self.tray_trimmed = trim;
         // Idle GPU/CPU sleep when hidden in tray or minimized (zero wasted GPU redraws!)
         if main_hidden {
+            let allow_linked_when_restored = self.hub.prefs.onboarding_done
+                && matches!(self.hub.auth, AuthPhase::Authenticated(_))
+                && !self.mini_mode
+                && !self.zen_mode;
+            self.linked_capsule_active = self.sync_linked_player(
+                ctx,
+                &snap,
+                float_rgb_to_c32(self.smooth_accent),
+                allow_linked_when_restored,
+            );
             self.schedule_next_frame(
                 ctx,
                 snap.state.is_active(),
@@ -1508,24 +1971,191 @@ impl eframe::App for RustsoundApp {
         let is_max = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
         handle_frameless_resize_borders(ctx, is_max);
 
-        // Trigger smooth 280ms AppReveal AFTER the very first rendered frame (never before!).
+        // Compact 460×300 centered splash waits for mixes/feed/likes (min 0.55s, max 3.5s),
+        // then smoothly expands centered on screen into the full main window.
+        let mut splash_expand_overlay: Option<(f32, f32, f32)> = None;
         match self.splash_phase {
-            SplashPhase::WaitingFirstFrame => {
+            SplashPhase::WaitingData { started_at } => {
                 self.perf.mark_first_frame();
-                self.anims
-                    .trigger(AnimSlot::AppReveal, 0.0, 1.0, AnimKind::AppReveal);
-                self.splash_reveal_veil = 1.0;
-                self.splash_phase = SplashPhase::Revealing;
-                ctx.request_repaint();
+                let elapsed = started_at.elapsed().as_secs_f32();
+                let (target_prog, status_str, data_ready) = if !self.hub.prefs.onboarding_done {
+                    (
+                        0.45 + 0.55 * (elapsed / SPLASH_MIN_SECS).clamp(0.0, 1.0),
+                        loc("Preparing workspace…", "Подготовка интерфейса…"),
+                        true,
+                    )
+                } else {
+                    match &self.hub.auth {
+                        AuthPhase::CheckingSaved => (
+                            0.28 + 0.18 * (elapsed / SPLASH_MAX_SECS).clamp(0.0, 1.0),
+                            loc("Checking account…", "Проверяем аккаунт…"),
+                            false,
+                        ),
+                        AuthPhase::Required { .. } | AuthPhase::SigningIn => (
+                            0.55 + 0.45 * (elapsed / SPLASH_MIN_SECS).clamp(0.0, 1.0),
+                            loc("Ready to sign in", "Готово к входу"),
+                            true,
+                        ),
+                        AuthPhase::Authenticated(_) => {
+                            let home_done = !self.hub.loading_home;
+                            let stream_done = !self.hub.loading_stream;
+                            let likes_done = !self.hub.loading_likes;
+                            let ids_done = !self.hub.loading_like_ids;
+                            let done_cnt = u8::from(home_done)
+                                + u8::from(stream_done)
+                                + u8::from(likes_done)
+                                + u8::from(ids_done);
+                            let all_done = done_cnt == 4;
+                            let st_text = if all_done {
+                                loc("Ready", "Готово")
+                            } else if !home_done && !stream_done {
+                                loc(
+                                    "Loading mixes, feed & likes…",
+                                    "Загружаем миксы, ленту и лайки…",
+                                )
+                            } else if !stream_done {
+                                loc("Loading feed & likes…", "Загружаем ленту и лайки…")
+                            } else if !likes_done || !ids_done {
+                                loc("Loading likes…", "Загружаем лайки…")
+                            } else {
+                                loc("Loading mixes…", "Загружаем миксы…")
+                            };
+                            let frac = 0.25 + 0.75 * (done_cnt as f32 / 4.0);
+                            (frac, st_text, all_done)
+                        }
+                    }
+                };
+                self.splash_smooth_progress = exp_smooth(
+                    self.splash_smooth_progress,
+                    target_prog,
+                    5.5,
+                    dt.clamp(0.008, 0.05),
+                );
+                let finished_wait =
+                    (data_ready && elapsed >= SPLASH_MIN_SECS) || elapsed >= SPLASH_MAX_SECS;
+                if finished_wait {
+                    let ppp = ctx.pixels_per_point().max(1.0);
+                    let to_rect = target_main_window_rect(self.hwnd, self.saved_normal_size, ppp);
+                    let from_rect = crate::win_dwm::window_rect_physical(self.hwnd).unwrap_or_else(
+                        || {
+                            let sw = (SPLASH_W * ppp).round() as i32;
+                            let sh = (SPLASH_H * ppp).round() as i32;
+                            let cx = to_rect[0] + (to_rect[2] - sw) / 2;
+                            let cy = to_rect[1] + (to_rect[3] - sh) / 2;
+                            [cx, cy, sw, sh]
+                        },
+                    );
+                    if self.anims.enabled && !self.safe_mode {
+                        self.splash_phase = SplashPhase::Expanding {
+                            started_at: std::time::Instant::now(),
+                            origin_started_at: started_at,
+                            from_rect,
+                            to_rect,
+                            last_set: from_rect,
+                        };
+                        self.splash_reveal_veil = 1.0;
+                        ctx.request_repaint();
+                    } else {
+                        crate::win_dwm::set_window_rect_physical(
+                            self.hwnd, to_rect[0], to_rect[1], to_rect[2], to_rect[3],
+                        );
+                        let min_sz = crate::win_dwm::adaptive_min_window_size(self.hwnd, ppp);
+                        self.last_work_min_size = Some(min_sz);
+                        ctx.send_viewport_cmd(ViewportCommand::MinInnerSize(Vec2::new(
+                            min_sz[0], min_sz[1],
+                        )));
+                        self.splash_reveal_veil = 0.0;
+                        self.splash_phase = SplashPhase::Done;
+                        self.perf.mark_interactive_ready();
+                    }
+                }
+                if matches!(self.splash_phase, SplashPhase::WaitingData { .. }) {
+                    draw_splash_screen(
+                        root_ui,
+                        ctx,
+                        self.hwnd,
+                        elapsed,
+                        self.splash_smooth_progress,
+                        status_str,
+                        false,
+                        1.0,
+                        if self.safe_mode { 0.0 } else { 22.0 },
+                        true,
+                        true,
+                    );
+                    ctx.request_repaint_after(std::time::Duration::from_millis(16));
+                    return;
+                }
             }
-            SplashPhase::Revealing => {
-                ctx.request_repaint_after(std::time::Duration::from_millis(16));
-                let v = self.anims.value(AnimSlot::AppReveal, 1.0);
-                self.splash_reveal_veil = (1.0 - v).clamp(0.0, 1.0);
-                if !self.anims.is_slot_active(AnimSlot::AppReveal) {
+            SplashPhase::Expanding {
+                started_at,
+                origin_started_at,
+                from_rect,
+                to_rect,
+                ref mut last_set,
+            } => {
+                let t = (started_at.elapsed().as_secs_f32() / SPLASH_EXPAND_SECS).clamp(0.0, 1.0);
+                // Smooth ease-out-cubic keeps the centered window growth graceful from start to finish.
+                let ease = 1.0 - (1.0 - t).powi(3);
+                let lerp = |a: i32, b: i32| (a as f32 + (b - a) as f32 * ease).round() as i32;
+                let cur = [
+                    lerp(from_rect[0], to_rect[0]),
+                    lerp(from_rect[1], to_rect[1]),
+                    lerp(from_rect[2], to_rect[2]),
+                    lerp(from_rect[3], to_rect[3]),
+                ];
+                if cur != *last_set {
+                    crate::win_dwm::set_window_rect_physical(
+                        self.hwnd, cur[0], cur[1], cur[2], cur[3],
+                    );
+                    *last_set = cur;
+                }
+                if t >= 1.0 {
+                    crate::win_dwm::set_window_rect_physical(
+                        self.hwnd, to_rect[0], to_rect[1], to_rect[2], to_rect[3],
+                    );
+                    let min_sz = crate::win_dwm::adaptive_min_window_size(
+                        self.hwnd,
+                        ctx.pixels_per_point().max(1.0),
+                    );
+                    self.last_work_min_size = Some(min_sz);
+                    ctx.send_viewport_cmd(ViewportCommand::MinInnerSize(Vec2::new(
+                        min_sz[0], min_sz[1],
+                    )));
                     self.splash_reveal_veil = 0.0;
                     self.splash_phase = SplashPhase::Done;
                     self.perf.mark_interactive_ready();
+                } else {
+                    let veil_alpha = (1.0 - ((t - 0.14) / 0.82).clamp(0.0, 1.0)).powi(2);
+                    let corner_r = if self.safe_mode {
+                        0.0
+                    } else {
+                        22.0 * (1.0 - ease)
+                    };
+                    self.splash_reveal_veil = veil_alpha;
+                    if t < 0.18 {
+                        draw_splash_screen(
+                            root_ui,
+                            ctx,
+                            self.hwnd,
+                            origin_started_at.elapsed().as_secs_f32(),
+                            1.0,
+                            loc("Ready", "Готово"),
+                            false,
+                            1.0,
+                            corner_r,
+                            false,
+                            false,
+                        );
+                        ctx.request_repaint_after(std::time::Duration::from_millis(16));
+                        return;
+                    }
+                    splash_expand_overlay = Some((
+                        origin_started_at.elapsed().as_secs_f32(),
+                        veil_alpha,
+                        corner_r,
+                    ));
+                    ctx.request_repaint_after(std::time::Duration::from_millis(16));
                 }
             }
             SplashPhase::Done => {
@@ -1546,7 +2176,10 @@ impl eframe::App for RustsoundApp {
             self.anims.trigger(AnimSlot::PageSwitch, 0.0, 1.0, kind);
             self.last_page_for_anim = self.hub.page;
         }
-        let cur_cover = snap.current_track.as_ref().and_then(|t| t.best_artwork_url());
+        let cur_cover = snap
+            .current_track
+            .as_ref()
+            .and_then(|t| t.best_artwork_url());
         if cur_cover != self.last_cover_url {
             self.last_cover_url = cur_cover;
             self.anims
@@ -1575,11 +2208,19 @@ impl eframe::App for RustsoundApp {
 
         // 0.5. Первый запуск: анимация «Добро пожаловать в Rustsound» + выбор Classic / Lite / Ultra-Lite + дизайн
         if !self.hub.prefs.onboarding_done {
+            self.live_wallpaper.stop();
+            self.linked_capsule_active = self.sync_linked_player(
+                ctx,
+                &snap,
+                float_rgb_to_c32(self.smooth_accent),
+                false,
+            );
             trace_boot("onboarding");
-            if self.splash_reveal_veil > 0.0 {
-                root_ui.set_opacity(1.0-self.splash_reveal_veil);
-                ctx.request_repaint();
-            }
+            ctx.layer_painter(egui::LayerId::background()).rect_filled(
+                ctx.content_rect(),
+                0.0,
+                Color32::from_rgb(12, 12, 14),
+            );
             Panel::top("onboard_top_bar")
                 .exact_size(38.0)
                 .resizable(false)
@@ -1643,20 +2284,34 @@ impl eframe::App for RustsoundApp {
                 self.save_theme();
                 self.hub.push_toast(format!("Режим: {}", profile.title()));
             }
+            paint_splash_expand_veil(ctx, self.hwnd, splash_expand_overlay);
             trace_boot("complete");
-            let onb_ms = if is_focused_early { 100 } else { 250 };
+            let onb_ms = if splash_expand_overlay.is_some() {
+                16
+            } else if is_focused_early {
+                100
+            } else {
+                250
+            };
             ctx.request_repaint_after(std::time::Duration::from_millis(onb_ms));
             return;
         }
 
         let is_focused = ctx.input(|i| i.viewport().focused.unwrap_or(true));
 
-        self.hub.tick_route_auto_refresh(gm_active || profile == PerformanceProfile::UltraLite);
+        self.hub
+            .tick_route_auto_refresh(gm_active || profile == PerformanceProfile::UltraLite);
 
         if let Some(ref err) = snap.error {
             let err_msg = if err.contains("Audio start failed") || err.contains("segment[") {
-                loc("Could not start playback. Check the connection and retry.", "Не удалось загрузить аудио. Проверь подключение и повтори запуск.").to_owned()
-            } else { format!("Audio: {err}") };
+                loc(
+                    "Could not start playback. Check the connection and retry.",
+                    "Не удалось загрузить аудио. Проверь подключение и повтори запуск.",
+                )
+                .to_owned()
+            } else {
+                format!("Audio: {err}")
+            };
             self.hub.push_dedup_audio_toast(err_msg);
         }
         let preview_id = snap
@@ -1678,10 +2333,11 @@ impl eframe::App for RustsoundApp {
             }
         }
 
-        let preferred_bg = snap.current_track.as_ref().and_then(|track| track.best_artwork_url());
-        if self.theme.mode == UiMode::CustomGlassStudio
-            && !self.hub.prefs.performance_profile.is_lite()
-        {
+        if use_glass_gpu && !self.mini_mode && !self.zen_mode {
+            let preferred_bg = snap
+                .current_track
+                .as_ref()
+                .and_then(|track| track.best_artwork_url());
             self.images.sync_gpu_backdrop(ctx, preferred_bg.as_deref());
         }
 
@@ -1706,27 +2362,22 @@ impl eframe::App for RustsoundApp {
         self.smooth_accent = smooth_color(self.smooth_accent, target_accent, anim_spd, dt);
         let live_accent = float_rgb_to_c32(self.smooth_accent);
 
-        // Чистые визуалы без дефолтных серых egui-рамок и синего фокуса
-        let mut visuals = if self.theme.mode == UiMode::SoundCloudClassic
-            && self.theme.classic_variant == ClassicVariant::Light
+        // Keep separate 4-sided linked Player Capsule OS window synced (hidden during splash/auth/mini/zen/tray)
+        let allow_linked = matches!(self.splash_phase, SplashPhase::Done)
             && matches!(self.hub.auth, AuthPhase::Authenticated(_))
-        {
-            egui::Visuals::light()
-        } else {
-            egui::Visuals::dark()
-        };
-        let neutral = if visuals.dark_mode {
-            Color32::WHITE
-        } else {
-            Color32::BLACK
-        };
-        visuals.selection.bg_fill = c32_with_alpha(neutral, 45);
-        visuals.selection.stroke = Stroke::new(1.0, c32_with_alpha(neutral, 140));
-        visuals.hyperlink_color = Color32::from_rgb(105, 159, 255);
-        ctx.set_visuals(visuals);
+            && !self.mini_mode
+            && !self.zen_mode;
+        self.linked_capsule_active =
+            self.sync_linked_player(ctx, &snap, live_accent, allow_linked);
 
         // 1. Обязательный экран входа 1-в-1 к сайту SoundCloud
         if !matches!(self.hub.auth, AuthPhase::Authenticated(_)) {
+            self.live_wallpaper.stop();
+            ctx.layer_painter(egui::LayerId::background()).rect_filled(
+                ctx.content_rect(),
+                0.0,
+                Color32::from_rgb(12, 12, 14),
+            );
             Panel::top("auth_top_bar")
                 .exact_size(38.0)
                 .resizable(false)
@@ -1766,19 +2417,31 @@ impl eframe::App for RustsoundApp {
                     render_mandatory_auth_screen(ui, &mut self.hub);
                 });
             self.draw_overlays(ctx, Color32::WHITE);
+            paint_splash_expand_veil(ctx, self.hwnd, splash_expand_overlay);
             let auth_busy = matches!(
                 self.hub.auth,
                 crate::state::AuthPhase::SigningIn | crate::state::AuthPhase::CheckingSaved
             );
             trace_boot("auth-done");
-            let auth_delay_ms = if !matches!(self.splash_phase, SplashPhase::Done) { 16 } else if auth_busy { 32 } else { 350 };
+            let auth_delay_ms = if !matches!(self.splash_phase, SplashPhase::Done) {
+                16
+            } else if auth_busy {
+                32
+            } else {
+                350
+            };
             ctx.request_repaint_after(std::time::Duration::from_millis(auth_delay_ms));
             return;
         }
 
         // 2. Компактный Мини-Плеер поверх окон
         if self.mini_mode {
-            let _ = self.sync_linked_player(ctx, &snap, live_accent, false);
+            self.live_wallpaper.pause();
+            ctx.layer_painter(egui::LayerId::background()).rect_filled(
+                ctx.content_rect(),
+                0.0,
+                Color32::from_rgb(14, 15, 19),
+            );
             Panel::top("mini_hdr")
                 .exact_size(32.0)
                 .resizable(false)
@@ -1849,8 +2512,12 @@ impl eframe::App for RustsoundApp {
 
         // 2.5 Fullscreen Zen & Karaoke Lyrics Mode (F11)
         if self.zen_mode {
-            // Keep the linked player window alive and hidden (zero destroy/recreate -> zero white border flash!)
-            let _ = self.sync_linked_player(ctx, &snap, live_accent, false);
+            self.live_wallpaper.pause();
+            ctx.layer_painter(egui::LayerId::background()).rect_filled(
+                ctx.content_rect(),
+                0.0,
+                Color32::from_rgb(10, 11, 14),
+            );
             crate::win_dwm::clear_floating_player_region(
                 self.hwnd,
                 &mut self.floating_player_region,
@@ -1858,11 +2525,7 @@ impl eframe::App for RustsoundApp {
             if let Some(ref trk) = snap.current_track {
                 self.hub.ensure_lyrics_for_track(trk, false);
             }
-            let whisper_state = crate::views::lyrics_view::WhisperPanelState {
-                running: self.hub.lyrics_whisper_running,
-                progress: self.hub.lyrics_whisper_progress.lock().clone(),
-                error: self.hub.lyrics_whisper_error.clone(),
-            };
+
             let mut zen_stay_open = true;
             let lyr_act = render_zen_fullscreen(
                 root_ui,
@@ -1875,7 +2538,7 @@ impl eframe::App for RustsoundApp {
                 live_accent,
                 gm_active,
                 &mut zen_stay_open,
-                &whisper_state,
+
                 &mut self.lyrics_show_versions,
             );
             self.apply_lyrics_action(lyr_act, &snap);
@@ -1899,7 +2562,6 @@ impl eframe::App for RustsoundApp {
         }
 
         self.sleep_timer_anchor = None;
-        self.linked_player_visible = self.sync_linked_player(ctx, &snap, live_accent, true);
         // 3. Main interface: Mode 1 (SoundCloud Classic) vs Mode 2 (Custom Glass Studio)
         match self.theme.mode {
             UiMode::SoundCloudClassic => {
@@ -1918,6 +2580,7 @@ impl eframe::App for RustsoundApp {
         }
 
         self.draw_overlays(ctx, live_accent);
+        self.draw_linked_capsule_drop_preview(ctx, live_accent);
 
         // What's New modal (shown once per version upgrade or from Settings)
         if crate::views::whats_new::render_whats_new_modal(ctx, &mut self.hub.show_whats_new) {
@@ -1961,18 +2624,27 @@ impl eframe::App for RustsoundApp {
                     self.hub.push_toast(format!("DSP: {}", preset.title()));
                 }
                 PaletteCommand::ToggleDetachCapsule => {
-                    let p = self.glass_layout.panel_mut(PanelKind::Player);
-                    p.visible = true;
-                    p.detached = !p.detached;
-                    p.dynamic_island = false;
-                    let on = p.detached;
+                    let was_detached = self.glass_layout.panel(PanelKind::Player).detached;
+                    {
+                        let p = self.glass_layout.panel_mut(PanelKind::Player);
+                        p.visible = true;
+                        p.detached = false;
+                        p.dynamic_island = false;
+                    }
+                    if was_detached {
+                        self.glass_layout.linked_capsule.enabled = false;
+                    } else {
+                        self.glass_layout.linked_capsule.enabled =
+                            !self.glass_layout.linked_capsule.enabled;
+                    }
+                    let on = self.glass_layout.linked_capsule.enabled;
                     let _ = self
                         .hub
                         .api
                         .storage()
                         .set_json("glass_layout_v1", &self.glass_layout);
                     self.hub.push_toast(if on {
-                        "Капсула откреплена"
+                        "Отдельное окно-капсула включено"
                     } else {
                         "Капсула возвращена в окно"
                     });
@@ -1983,6 +2655,9 @@ impl eframe::App for RustsoundApp {
                     p.dynamic_island = !p.dynamic_island;
                     p.detached = p.dynamic_island;
                     let on = p.dynamic_island;
+                    if on {
+                        self.glass_layout.linked_capsule.enabled = false;
+                    }
                     let _ = self
                         .hub
                         .api
@@ -2047,6 +2722,13 @@ impl eframe::App for RustsoundApp {
                     if let Some(pr) = self.theme.saved_presets.get(idx).cloned() {
                         self.theme.mode = UiMode::CustomGlassStudio;
                         self.theme.studio = pr;
+                        self.glass_layout
+                            .sync_background_mode_for_backdrop(self.theme.studio.dwm_backdrop);
+                        let _ = self
+                            .hub
+                            .api
+                            .storage()
+                            .set_json("glass_layout_v1", &self.glass_layout);
                         apply_profile_to_theme(self.hub.prefs.performance_profile, &mut self.theme);
                         self.save_theme();
                     }
@@ -2057,11 +2739,18 @@ impl eframe::App for RustsoundApp {
             }
         }
 
+        // Fade out splash veil seamlessly over the newly expanded main window.
+        paint_splash_expand_veil(ctx, self.hwnd, splash_expand_overlay);
+
         // 4. Performance telemetry update & unified frame pacing scheduler.
         let img_metrics = self.images.metrics();
         let ram_mib = if self.last_ram_sample_at.elapsed().as_secs() >= 2 {
             self.last_ram_sample_at = std::time::Instant::now();
-            crate::win_dwm::get_process_memory(None).map(|m| m.mib)
+            let sample = crate::win_dwm::get_process_memory(None).map(|m| m.mib);
+            if sample.is_some_and(|m| m >= 168.0) {
+                self.images.trim_under_pressure();
+            }
+            sample
         } else {
             None
         };
@@ -2091,7 +2780,7 @@ impl eframe::App for RustsoundApp {
             visualizer_visible,
             is_focused,
             false,
-            widgets_active || detached_player_on,
+            widgets_active || detached_player_on || self.linked_capsule_active,
             battery_saver || gm_active,
             has_more_inbox || has_more_images,
         );

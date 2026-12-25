@@ -405,23 +405,23 @@ pub fn render_add_to_playlist_modal(ctx: &Context, hub: &mut DataHub, accent: Co
         return;
     };
     let screen = ctx.content_rect();
-    let w = 420.0_f32.min(screen.width() - 32.0);
-    let pos = Pos2::new(screen.center().x - w * 0.5, screen.center().y - 210.0);
+    let w = 360.0_f32.min((screen.width() - 24.0).max(200.0));
+    let pos = Pos2::new(screen.center().x - w * 0.5, (screen.center().y - 166.0).max(screen.top() + 8.0));
 
     Area::new(Id::unique("rc_add_to_pl_modal"))
         .order(Order::Foreground)
         .fixed_pos(pos)
         .show(ctx, |ui| {
             Frame::new()
-                .fill(Color32::from_rgba_unmultiplied(16, 17, 21, 252))
+                .fill(Color32::from_gray(18))
                 .stroke(Stroke::new(
                     1.0,
                     Color32::from_rgba_unmultiplied(255, 255, 255, 32),
                 ))
                 .corner_radius(CornerRadius::same(16))
-                .inner_margin(Margin::same(18))
+                .inner_margin(Margin::same(12))
                 .show(ui, |ui| {
-                    ui.set_width(w - 36.0);
+                    ui.set_width(w - 24.0);
                     ui.horizontal(|ui| {
                         ui.label(txt_bold(
                             loc("Add to Playlist", "Добавить в плейлист"),
@@ -465,7 +465,7 @@ pub fn render_add_to_playlist_modal(ctx: &Context, hub: &mut DataHub, accent: Co
                     ui.horizontal(|ui| {
                         ui.add(
                             TextEdit::singleline(&mut hub.new_playlist_title)
-                                .desired_width((ui.available_width() - 102.0).max(160.0))
+                                .desired_width((ui.available_width() - 102.0).max(64.0))
                                 .hint_text(loc("Playlist name...", "Название плейлиста...")),
                         );
                         if pill_btn(
@@ -539,7 +539,7 @@ pub fn render_add_to_playlist_modal(ctx: &Context, hub: &mut DataHub, accent: Co
 
                     ScrollArea::vertical()
                         .id_salt("atp_pl_list")
-                        .max_height(210.0)
+                        .max_height((screen.height() - 235.0).clamp(72.0, 150.0))
                         .show(ui, |ui| {
                             if owned.is_empty() {
                                 ui.label(txt_reg(

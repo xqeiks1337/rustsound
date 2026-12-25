@@ -329,7 +329,12 @@ impl PerfTelemetry {
             sanitize_diagnostic_text(&ctx.build_id)
         ));
         out.push_str(&format!(
-            "Windows: {}\n",
+            "{}: {}\n",
+            if cfg!(target_os = "windows") {
+                "Windows"
+            } else {
+                "OS"
+            },
             sanitize_diagnostic_text(&ctx.windows_version)
         ));
         out.push_str(&format!(

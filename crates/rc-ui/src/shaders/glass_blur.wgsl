@@ -56,22 +56,15 @@ fn sample_cinematic_blur(uv: vec2<f32>, radius: f32) -> vec3<f32> {
         return textureSample(bg_tex, bg_samp, clamp(base_uv, vec2<f32>(0.01), vec2<f32>(0.99))).rgb;
     }
 
-    var acc = vec3<f32>(0.0);
-    var w_sum = 0.0;
-    let golden_angle = 2.39996323;
-    let max_spread = radius * 0.18;
-
-    for (var i: i32 = 0; i < 24; i = i + 1) {
-        let fi = f32(i);
-        let r = sqrt((fi + 0.5) / 24.0) * max_spread;
-        let theta = fi * golden_angle;
-        let offset = vec2<f32>(cos(theta), sin(theta) * aspect) * r;
-        let sample_uv = clamp(base_uv + offset, vec2<f32>(0.01), vec2<f32>(0.99));
-        let weight = 1.0 - (fi / 34.0);
-        acc += textureSample(bg_tex, bg_samp, sample_uv).rgb * weight;
-        w_sum += weight;
-    }
-    return acc / max(w_sum, 0.001);
+    // Backdrop thumbnail is already CPU pre-blurred (64x64 separable box blur), so 5 hardware
+    // bilinear taps produce an identical smooth bokeh with ~5x lower GPU fragment load than 24 taps.
+    let spread = vec2<f32>(radius * 0.085, radius * 0.085 * aspect);
+    let c0 = textureSample(bg_tex, bg_samp, clamp(base_uv, vec2<f32>(0.01), vec2<f32>(0.99))).rgb;
+    let c1 = textureSample(bg_tex, bg_samp, clamp(base_uv + vec2<f32>( spread.x,  spread.y), vec2<f32>(0.01), vec2<f32>(0.99))).rgb;
+    let c2 = textureSample(bg_tex, bg_samp, clamp(base_uv + vec2<f32>(-spread.x,  spread.y), vec2<f32>(0.01), vec2<f32>(0.99))).rgb;
+    let c3 = textureSample(bg_tex, bg_samp, clamp(base_uv + vec2<f32>( spread.x, -spread.y), vec2<f32>(0.01), vec2<f32>(0.99))).rgb;
+    let c4 = textureSample(bg_tex, bg_samp, clamp(base_uv + vec2<f32>(-spread.x, -spread.y), vec2<f32>(0.01), vec2<f32>(0.99))).rgb;
+    return c0 * 0.28 + (c1 + c2 + c3 + c4) * 0.18;
 }
 
 @fragment

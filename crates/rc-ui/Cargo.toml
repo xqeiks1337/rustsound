@@ -6,14 +6,9 @@ license.workspace = true
 authors.workspace = true
 description = "Dual-mode GPU UI for Rustsound (Mode 1: SoundCloud Classic, Mode 2: DX12/11 Liquid Glass Studio with Live Theme & Layout Constructor)"
 
-[features]
-default = ["local-asr"]
-local-asr = ["dep:rc-asr"]
-
 [dependencies]
 rc-net.workspace = true
 rc-core.workspace = true
-rc-asr = { workspace = true, optional = true }
 rc-audio.workspace = true
 rc-ui-core.workspace = true
 eframe.workspace = true
@@ -30,8 +25,18 @@ flate2.workspace = true
 parking_lot.workspace = true
 rfd.workspace = true
 raw-window-handle.workspace = true
-windows-sys.workspace = true
-windows.workspace = true
 tracing.workspace = true
 anyhow.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows-sys.workspace = true
+windows.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+eframe = { workspace = true, features = ["x11", "wayland"] }
+futures-util.workspace = true
+zbus.workspace = true
+x11rb.workspace = true
+libc.workspace = true
+arboard.workspace = true
 

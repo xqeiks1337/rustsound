@@ -3,6 +3,13 @@ use super::*;
 impl RustsoundApp {
 
     pub(super) fn draw_overlays(&mut self, ctx: &Context, accent: Color32) {
+        if let Some(editor) = &mut self.lyric_editor {
+            if editor.show(ctx, &mut self.hub, &self.audio) {
+                self.lyric_editor = None;
+                self.cached_widget_lyrics = None;
+            }
+            return;
+        }
         let screen = ctx.content_rect();
 
         if self.hub.show_search_preview && !self.mini_mode && !self.zen_mode {
@@ -88,11 +95,7 @@ impl RustsoundApp {
                                     }
                                 });
                             });
-                            let whisper_state = crate::views::lyrics_view::WhisperPanelState {
-                                running: self.hub.lyrics_whisper_running,
-                                progress: self.hub.lyrics_whisper_progress.lock().clone(),
-                                error: self.hub.lyrics_whisper_error.clone(),
-                            };
+
                             lyr_action = render_lyrics_panel(
                                 ui,
                                 &snap_lyr,
@@ -101,7 +104,7 @@ impl RustsoundApp {
                                 self.hub.lyrics_loading,
                                 accent,
                                 false,
-                                &whisper_state,
+
                                 &mut self.lyrics_show_versions,
                             );
                         });
@@ -161,10 +164,39 @@ impl RustsoundApp {
                     });
                 });
         }
-        if self.hub.security_challenge.is_some() {
+        if self.hub.challenge_window_open() {
+            Area::new(Id::unique("sc_action_progress"))
+                .order(Order::Foreground)
+                .anchor(Align2::RIGHT_BOTTOM, Vec2::new(-16.0, -130.0))
+                .show(ctx, |ui| {
+                    Frame::new()
+                        .fill(Color32::from_rgb(25, 26, 31))
+                        .corner_radius(CornerRadius::same(12))
+                        .inner_margin(Margin::symmetric(16, 12))
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.spinner();
+                                ui.label("Жду, пока ты закончишь в окне SoundCloud…");
+                                if ui.button("Отмена").clicked() {
+                                    self.hub.cancel_challenge_window();
+                                }
+                            });
+                        });
+                });
+            ctx.request_repaint_after(std::time::Duration::from_millis(250));
+        } else if let Some(action) = self.hub.security_challenge.as_ref() {
+            let like_info = match action {
+                crate::state::ChallengeAction::Like {
+                    track,
+                    is_datadome,
+                    reason,
+                    ..
+                } => Some((self.hub.is_like_pending(track.id), *is_datadome, reason.clone())),
+                _ => None,
+            };
             Area::new(Id::unique("sc_action_notice"))
                 .order(Order::Foreground)
-                .anchor(Align2::RIGHT_BOTTOM, Vec2::new(-16.0,-96.0))
+                .anchor(Align2::RIGHT_BOTTOM, Vec2::new(-16.0, -130.0))
                 .show(ctx, |ui| {
                     Frame::new()
                         .fill(Color32::from_rgb(25, 26, 31))
@@ -172,26 +204,61 @@ impl RustsoundApp {
                         .inner_margin(Margin::same(24))
                         .show(ui, |ui| {
                             ui.set_width((screen.width() - 80.0).clamp(200.0, 480.0));
-                            ui.heading("SoundCloud не подтвердил действие");
-                            ui.add_space(12.0);
-                            ui.label("Сервис запросил проверку. Пройди её в том же аккаунте на сайте и повтори действие.");
-                            ui.add_space(16.0);
-                            if ui.button("Открыть SoundCloud").clicked() {
-                                self.hub.open_challenge_browser();
+                            let heading = match &like_info {
+                                Some((_, true, _)) => "DataDome запросил проверку (лайк)",
+                                Some((_, false, _)) => "SoundCloud отклонил лайк (HTTP 403)",
+                                None => "SoundCloud просит проверку",
+                            };
+                            ui.heading(heading);
+                            ui.add_space(10.0);
+                            if let Some((_, _, ref reason)) = like_info
+                                && !reason.is_empty()
+                            {
+                                ui.label(txt_reg(
+                                    reason,
+                                    11.5,
+                                    Color32::from_rgb(252, 165, 165),
+                                ));
+                                ui.add_space(6.0);
                             }
-                            ui.horizontal_wrapped(|ui| {
-                                if ui.button("Повторить операцию").clicked() {
-                                    self.hub.retry_security_challenge();
+                            ui.label(match &like_info {
+                                Some((_, true, _)) => {
+                                    "Откроется окно SoundCloud через встроенный обход. Пройди проверку (или поставь лайк на странице) — Rustsound подхватит обновлённую проверку, автоматически повторит лайк и закроет окно."
                                 }
-                                if ui.button("Закрыть").clicked() || ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+                                Some((_, false, _)) => {
+                                    "Откроется окно SoundCloud через встроенный обход, чтобы обновить проверку сессии и повторить лайк автоматически. Также можно поставить лайк на странице и нажать «Проверить лайк»."
+                                }
+                                None => {
+                                    "Откроется окно SoundCloud. Сделай это действие там и закрой окно. Если попросит войти, войди один раз, дальше вход запомнится."
+                                }
+                            });
+                            ui.add_space(16.0);
+                            ui.horizontal_wrapped(|ui| {
+                                let open = egui::Button::new(
+                                    egui::RichText::new("Открыть окно SoundCloud")
+                                        .color(Color32::WHITE),
+                                )
+                                .fill(Color32::from_rgb(255, 85, 0));
+                                if ui.add(open).clicked() {
+                                    self.hub.open_challenge_window();
+                                }
+                                if let Some((pending, _, _)) = like_info
+                                    && ui.add_enabled(!pending, egui::Button::new(
+                                        if pending { "Сверяем лайк…" } else { "Проверить лайк" }
+                                    )).clicked()
+                                {
+                                    self.hub.check_challenged_like();
+                                }
+                                if ui.button("Закрыть").clicked()
+                                    || ctx.input(|i| i.key_pressed(egui::Key::Escape))
+                                {
                                     self.hub.security_challenge = None;
                                     ctx.request_repaint();
                                 }
                             });
                         });
                 });
-        }
-        if let Some((ref failed_track, _)) = self.hub.last_failed_like.clone() {
+        } else if let Some((ref failed_track, _)) = self.hub.last_failed_like.clone() {
             Area::new(Id::unique("rc_failed_like_retry"))
                 .order(Order::Tooltip)
                 .anchor(Align2::RIGHT_BOTTOM, Vec2::new(-20.0, -138.0))
@@ -320,6 +387,42 @@ impl RustsoundApp {
                 .collapsible(false)
                 .default_width(660.0)
                 .show(ctx, |ui| {
+                    // Compact persistent browser profile helper & explicit full reset action
+                    Frame::new()
+                        .fill(Color32::from_rgb(24, 26, 33))
+                        .stroke(Stroke::new(1.0, Color32::from_rgb(52, 57, 72)))
+                        .corner_radius(CornerRadius::same(10))
+                        .inner_margin(Margin::symmetric(12, 10))
+                        .show(ui, |ui| {
+                            ui.horizontal_wrapped(|ui| {
+                                ui.label(txt_reg(
+                                    loc(
+                                        "Browser profile is preserved between sign-ins so Google / Apple sessions stay ready.",
+                                        "Профиль браузера сохраняется между входами — сессии Google / Apple остаются внутри для быстрого входа.",
+                                    ),
+                                    11.8,
+                                    Color32::from_rgb(198, 203, 214),
+                                ));
+                                ui.add_space(8.0);
+                                if pill_btn(
+                                    ui,
+                                    "reset_signin_profile_help_btn",
+                                    loc("Reset browser profile", "Сбросить профиль браузера"),
+                                    Some(Icon::Trash),
+                                    Vec2::new(204.0, 28.0),
+                                    Color32::from_rgba_unmultiplied(255, 118, 56, 36),
+                                    Color32::from_rgba_unmultiplied(255, 118, 56, 72),
+                                    Color32::from_rgb(255, 198, 170),
+                                    None,
+                                    7.0,
+                                )
+                                .clicked()
+                                {
+                                    self.hub.reset_browser_signin_profile();
+                                }
+                            });
+                        });
+                    ui.add_space(10.0);
                     let ui_mode_label = match self.theme.mode {
                         UiMode::CustomGlassStudio => "Glass Studio",
                         _ => "Classic",

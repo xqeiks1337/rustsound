@@ -4,23 +4,64 @@ use egui::{
 };
 
 const BRAND_LOGO_HD_PNG: &[u8] = include_bytes!("../assets/logo_hd.png");
+const MAX_CACHED_LOGO_SIZES: usize = 8;
 
-/// Use a single texture throughout the reveal, including fractional DPI scales.
+/// Renders an exact-physical-pixel supersampled Rustsound logo texture from the crisp 1024x692 master
+/// so tiny header/tray sizes never shimmer from single-level bilinear downsampling.
 pub fn get_brand_logo_texture(ctx: &Context, phys_w: u32, phys_h: u32) -> Option<TextureHandle> {
-    let (bw, bh) = if phys_w <= 96 || phys_h <= 65 { (96,65) } else { (512,346) };
-    let id = egui::Id::unique(("rustsound_logo_crisp_v2", bw, bh));
-    if let Some(tex) = ctx.data(|d| d.get_temp::<TextureHandle>(id)) {
+    if phys_w == 0 || phys_h == 0 {
+        return None;
+    }
+    let cache_id = egui::Id::unique("rustsound_logo_exact_cache_v3");
+    let src_size_id = egui::Id::unique("rustsound_logo_src_dims_v3");
+    let (src_w, src_h) = ctx
+        .data(|d| d.get_temp::<(u32, u32)>(src_size_id))
+        .unwrap_or((1024, 692));
+    let scale = (phys_w as f32 / src_w.max(1) as f32).min(phys_h as f32 / src_h.max(1) as f32);
+    let tw = ((src_w as f32 * scale).round() as u32).clamp(8, 512);
+    let th = ((src_h as f32 * scale).round() as u32).clamp(6, 384);
+
+    if let Some(tex) = ctx.data(|d| {
+        d.get_temp::<Vec<((u32, u32), TextureHandle)>>(cache_id)
+            .and_then(|list| list.iter().find(|(k, _)| *k == (tw, th)).map(|(_, t)| t.clone()))
+    }) {
         return Some(tex);
     }
-    let bytes = if bw == 96 { include_bytes!("../assets/logo_sm.png").as_slice() } else { BRAND_LOGO_HD_PNG };
-    let img = image::load_from_memory(bytes).ok()?;
-    let (tw, th) = (img.width(), img.height());
-    let mut raw = img.into_rgba8().into_raw();
+
+    let img = image::load_from_memory(BRAND_LOGO_HD_PNG).ok()?;
+    let (actual_sw, actual_sh) = (img.width().max(1), img.height().max(1));
+    ctx.data_mut(|d| d.insert_temp(src_size_id, (actual_sw, actual_sh)));
+    let scale = (phys_w as f32 / actual_sw as f32).min(phys_h as f32 / actual_sh as f32);
+    let tw = ((actual_sw as f32 * scale).round() as u32).clamp(8, 512);
+    let th = ((actual_sh as f32 * scale).round() as u32).clamp(6, 384);
+
+    let resized = if tw == actual_sw && th == actual_sh {
+        img.to_rgba8()
+    } else {
+        img.resize_exact(tw, th, image::imageops::FilterType::Lanczos3)
+            .to_rgba8()
+    };
+    let mut raw = resized.into_raw();
+    // Slight small-size stroke readability boost keeps thin gear teeth and orbit tips crisp on dark bars.
+    let alpha_gamma = if th <= 26 {
+        0.82_f32
+    } else if th <= 42 {
+        0.88_f32
+    } else if th <= 68 {
+        0.94_f32
+    } else {
+        1.0_f32
+    };
     for px in raw.as_chunks_mut::<4>().0 {
-        if px[3] > 0 {
+        let a = px[3];
+        if a > 0 {
             px[0] = 255;
             px[1] = 255;
             px[2] = 255;
+            if alpha_gamma < 0.999 {
+                let af = (a as f32 / 255.0).powf(alpha_gamma);
+                px[3] = (af * 255.0).clamp(0.0, 255.0).round() as u8;
+            }
         }
     }
     let color_img = ColorImage::from_rgba_unmultiplied([tw as usize, th as usize], &raw);
@@ -29,7 +70,17 @@ pub fn get_brand_logo_texture(ctx: &Context, phys_w: u32, phys_h: u32) -> Option
         color_img,
         TextureOptions::LINEAR,
     );
-    ctx.data_mut(|d| d.insert_temp(id, tex.clone()));
+    ctx.data_mut(|d| {
+        let mut list = d
+            .get_temp::<Vec<((u32, u32), TextureHandle)>>(cache_id)
+            .unwrap_or_default();
+        list.retain(|(k, _)| *k != (tw, th));
+        if list.len() >= MAX_CACHED_LOGO_SIZES {
+            let _ = list.remove(0);
+        }
+        list.push(((tw, th), tex.clone()));
+        d.insert_temp(cache_id, list);
+    });
     Some(tex)
 }
 
@@ -96,20 +147,23 @@ pub fn draw_smooth_radial_glow(
     );
 }
 
-/// Draws the razor-sharp aspect-ratio-preserving Rustsound logo snapped to physical pixels.
+/// Draws the razor-sharp aspect-ratio-preserving Rustsound logo snapped 1:1 to physical pixels.
 pub fn draw_brand_logo(ctx: &Context, painter: &Painter, rect: Rect, tint: Color32) {
     let ppp = ctx.pixels_per_point().max(1.0);
-    let phys_w = (rect.width() * ppp).round() as u32;
-    let phys_h = (rect.height() * ppp).round() as u32;
+    let phys_w = (rect.width() * ppp).round().max(1.0) as u32;
+    let phys_h = (rect.height() * ppp).round().max(1.0) as u32;
     if let Some(tex) = get_brand_logo_texture(ctx, phys_w, phys_h) {
         let [tw, th] = tex.resolution();
-        let scale = (rect.width() / tw as f32).min(rect.height() / th as f32);
-        let draw_w = tw as f32 * scale;
-        let draw_h = th as f32 * scale;
+        let draw_w = tw as f32 / ppp;
+        let draw_h = th as f32 / ppp;
+        // If texture was clamped (e.g. >512px) keep aspect inside rect
+        let fit = (rect.width() / draw_w).min(rect.height() / draw_h).min(1.0);
+        let final_w = draw_w * fit;
+        let final_h = draw_h * fit;
         let c = rect.center();
-        let min_x = ((c.x - draw_w * 0.5) * ppp).round() / ppp;
-        let min_y = ((c.y - draw_h * 0.5) * ppp).round() / ppp;
-        let fitted = Rect::from_min_size(Pos2::new(min_x, min_y), Vec2::new(draw_w, draw_h));
+        let min_x = ((c.x - final_w * 0.5) * ppp).round() / ppp;
+        let min_y = ((c.y - final_h * 0.5) * ppp).round() / ppp;
+        let fitted = Rect::from_min_size(Pos2::new(min_x, min_y), Vec2::new(final_w, final_h));
         painter.image(
             tex.id(),
             fitted,
@@ -240,6 +294,80 @@ pub enum Icon {
     MessageSquare,
     HardDrive,
     Copy,
+    YooMoney,
+    Telegram,
+}
+
+/// Crisp vector YooMoney brand mark: white rounded Cyrillic letter «Ю» (no background disc).
+pub fn draw_yoomoney_icon(painter: &Painter, rect: Rect, fg: Color32, cutout: Color32) {
+    let s = rect.width().min(rect.height());
+    let c = rect.center();
+    let stem_x = c.x - s * 0.34;
+    let r = s * 0.082;
+    let h_half = s * 0.312;
+    // Left vertical stem as a single rounded stadium capsule matching the «О» ring height.
+    painter.rect_filled(
+        Rect::from_center_size(Pos2::new(stem_x, c.y), Vec2::new(r * 2.0, h_half * 2.0)),
+        CornerRadius::same(r.ceil().max(1.0) as u8),
+        fg,
+    );
+    // Horizontal connector bridging the stem and the «О» ring with identical stroke thickness.
+    painter.rect_filled(
+        Rect::from_min_max(
+            Pos2::new(stem_x, c.y - r),
+            Pos2::new(c.x - s * 0.06, c.y + r),
+        ),
+        CornerRadius::same(0),
+        fg,
+    );
+    // Rounded right ring «О» with matching stroke thickness (0.312 - 0.148 = 0.164 = 2*r).
+    let ring_center = Pos2::new(c.x + s * 0.12, c.y);
+    painter.circle_filled(ring_center, h_half, fg);
+    painter.circle_filled(ring_center, s * 0.148, cutout);
+}
+
+/// Crisp vector Telegram paper-airplane mark with authentic folded underside depth.
+pub fn draw_telegram_icon(painter: &Painter, rect: Rect, fg: Color32, cutout: Color32) {
+    let s = rect.width().min(rect.height());
+    let x0 = rect.left() + (rect.width() - s) * 0.5;
+    let y0 = rect.top() + (rect.height() - s) * 0.5;
+    let pt = |x: f32, y: f32| Pos2::new(x0 + (x / 24.0) * s, y0 + (y / 24.0) * s);
+    let mix = |w: f32| {
+        Color32::from_rgb(
+            (fg.r() as f32 * w + cutout.r() as f32 * (1.0 - w)).round() as u8,
+            (fg.g() as f32 * w + cutout.g() as f32 * (1.0 - w)).round() as u8,
+            (fg.b() as f32 * w + cutout.b() as f32 * (1.0 - w)).round() as u8,
+        )
+    };
+    let fold_mid = mix(0.78);
+    let fold_deep = mix(0.60);
+
+    // Every primitive is a triangle so `convex_polygon` is unconditionally strictly convex.
+    painter.add(Shape::convex_polygon(
+        vec![pt(21.6, 3.8), pt(10.8, 15.0), pt(7.8, 13.7)],
+        fold_mid,
+        Stroke::NONE,
+    ));
+    painter.add(Shape::convex_polygon(
+        vec![pt(7.8, 13.7), pt(10.8, 15.0), pt(9.8, 19.3)],
+        fold_mid,
+        Stroke::NONE,
+    ));
+    painter.add(Shape::convex_polygon(
+        vec![pt(9.8, 19.3), pt(13.1, 16.7), pt(10.8, 15.0)],
+        fold_deep,
+        Stroke::NONE,
+    ));
+    painter.add(Shape::convex_polygon(
+        vec![pt(1.9, 11.4), pt(21.6, 3.8), pt(7.8, 13.7)],
+        fg,
+        Stroke::NONE,
+    ));
+    painter.add(Shape::convex_polygon(
+        vec![pt(21.6, 3.8), pt(17.9, 20.1), pt(10.8, 15.0)],
+        fg,
+        Stroke::NONE,
+    ));
 }
 
 /// Рисует аутентичное белое 7-полосное векторное облако SoundCloud (как в шапке `soundcloud.com`).
@@ -873,6 +1001,12 @@ pub fn draw_icon(painter: &Painter, rect: Rect, icon: Icon, color: Color32) {
             painter.rect_stroke(r1, CornerRadius::same(2), st, egui::StrokeKind::Middle);
             painter.line_segment([pt(5.0, 15.0), pt(5.0, 5.0)], st);
             painter.line_segment([pt(5.0, 5.0), pt(15.0, 5.0)], st);
+        }
+        Icon::YooMoney => {
+            draw_yoomoney_icon(painter, rect, color, Color32::from_rgb(139, 63, 253));
+        }
+        Icon::Telegram => {
+            draw_telegram_icon(painter, rect, color, Color32::from_rgb(42, 171, 238));
         }
     }
 }

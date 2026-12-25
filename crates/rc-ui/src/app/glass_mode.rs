@@ -61,63 +61,132 @@ impl RustsoundApp {
             );
         }
 
-        if !self.hub.prefs.transparent_window || self.glass_layout.background_mode != GlassBackgroundMode::TransparentDesktop {
-            ctx.layer_painter(egui::LayerId::background()).rect_filled(body_rect,0.0,Color32::from_rgb(16,18,23));
-        }
-        if self.glass_layout.background_mode == GlassBackgroundMode::Wallpaper {
-            let allow_wallpaper = self.hub.prefs.performance_profile != PerformanceProfile::UltraLite;
-            let live_paused = gm_active || self.game_mode.is_battery_saver_active()
-                || !self.hub.prefs.animations_enabled
-                || ctx.input(|i| i.viewport().minimized.unwrap_or(false));
-            let wp_path = s.custom_wallpaper.as_deref().filter(|_| allow_wallpaper);
-            let is_live = wp_path.is_some_and(|p| self.live_wallpaper.handles_path(p));
-            let wallpaper = if is_live {
-                self.live_wallpaper
-                    .frame_texture(ctx, wp_path, live_paused)
-                    .cloned()
-            } else {
-                self.live_wallpaper.stop();
-                wp_path
-                    .and_then(|path| self.images.get_or_load(ctx, &format!("file://{path}")))
-                    .cloned()
-            };
-            if let Some(texture) = wallpaper {
-                let size = texture.resolution_vec2();
-                if size.x > 1.0
-                    && size.y > 1.0
-                    && body_rect.width() > 1.0
-                    && body_rect.height() > 1.0
-                {
-                    let ratio = (size.x / size.y) / (body_rect.width() / body_rect.height());
-                    let uv_size = if ratio > 1.0 {
-                        Vec2::new(1.0 / ratio, 1.0)
-                    } else {
-                        Vec2::new(1.0, ratio)
-                    };
-                    let uv = Rect::from_center_size(Pos2::new(0.5, 0.5), uv_size);
-                    let background = ctx.layer_painter(egui::LayerId::background());
-                    background.image(texture.id(), body_rect, uv, Color32::from_gray(148));
-                    background.rect_filled(body_rect, 0.0, Color32::from_black_alpha(54));
+        let allow_os_backdrop = self
+            .last_dwm_backdrop
+            .is_some_and(|b| b != DwmBackdrop::Solid);
+        let bg_painter = ctx.layer_painter(egui::LayerId::background());
+        match self.glass_layout.background_mode {
+            GlassBackgroundMode::TransparentDesktop => {
+                if !allow_os_backdrop {
+                    bg_painter.rect_filled(
+                        body_rect,
+                        0.0,
+                        Color32::from_rgb(s.bg_tint[0], s.bg_tint[1], s.bg_tint[2]),
+                    );
                 }
-            } else if !gm_active
-                && !self.hub.prefs.performance_profile.is_lite()
-                && s.widgets.show_ambient_glow
-            {
-                self.draw_dx12_glass_backdrop(ctx, accent, false, body_rect);
-            } else if !floating_strip {
-                ctx.layer_painter(egui::LayerId::background()).rect_filled(
+            }
+            GlassBackgroundMode::AcrylicGlass => {
+                let tint_alpha = if allow_os_backdrop { 96 } else { 255 };
+                bg_painter.rect_filled(
                     body_rect,
                     0.0,
-                    Color32::from_rgb(s.bg_tint[0], s.bg_tint[1], s.bg_tint[2]),
+                    Color32::from_rgba_unmultiplied(
+                        s.bg_tint[0],
+                        s.bg_tint[1],
+                        s.bg_tint[2],
+                        tint_alpha,
+                    ),
                 );
+            }
+            GlassBackgroundMode::Wallpaper => {
+                let allow_wallpaper =
+                    self.hub.prefs.performance_profile != PerformanceProfile::UltraLite;
+                let is_focused = ctx.input(|i| i.viewport().focused.unwrap_or(true))
+                    || crate::win_dwm::is_foreground_process_window();
+                // Pause live animated wallpapers automatically when unfocused (leaving Rustsound & its
+                // attached capsule), in game mode, battery saver, minimized, or animations disabled.
+                let live_paused = !is_focused
+                    || gm_active
+                    || self.game_mode.is_battery_saver_active()
+                    || !self.hub.prefs.animations_enabled
+                    || ctx.input(|i| i.viewport().minimized.unwrap_or(false));
+                let wp_path = s.custom_wallpaper.as_deref().filter(|_| allow_wallpaper);
+                let wallpaper = if wp_path.is_some() {
+                    self.live_wallpaper
+                        .wallpaper_texture(
+                            ctx,
+                            wp_path,
+                            live_paused,
+                            is_focused,
+                            self.hub.prefs.performance_profile.is_lite(),
+                        )
+                        .cloned()
+                } else {
+                    self.live_wallpaper.stop();
+                    None
+                };
+                if let Some(texture) = wallpaper {
+                    bg_painter.rect_filled(
+                        body_rect,
+                        0.0,
+                        Color32::from_rgb(s.bg_tint[0], s.bg_tint[1], s.bg_tint[2]),
+                    );
+                    let size = texture.resolution_vec2();
+                    if size.x > 1.0
+                        && size.y > 1.0
+                        && body_rect.width() > 1.0
+                        && body_rect.height() > 1.0
+                    {
+                        let ratio = (size.x / size.y) / (body_rect.width() / body_rect.height());
+                        let uv_size = if ratio > 1.0 {
+                            Vec2::new(1.0 / ratio, 1.0)
+                        } else {
+                            Vec2::new(1.0, ratio)
+                        };
+                        let uv = Rect::from_center_size(Pos2::new(0.5, 0.5), uv_size);
+                        bg_painter.image(texture.id(), body_rect, uv, Color32::from_gray(148));
+                        bg_painter.rect_filled(body_rect, 0.0, Color32::from_black_alpha(54));
+                    }
+                } else if wp_path.is_none()
+                    && !gm_active
+                    && !self.hub.prefs.performance_profile.is_lite()
+                    && s.widgets.show_ambient_glow
+                {
+                    if !allow_os_backdrop {
+                        bg_painter.rect_filled(
+                            body_rect,
+                            0.0,
+                            Color32::from_rgb(s.bg_tint[0], s.bg_tint[1], s.bg_tint[2]),
+                        );
+                    }
+                    self.draw_dx12_glass_backdrop(ctx, accent, false, body_rect);
+                } else if !floating_strip {
+                    let tint_alpha = if allow_os_backdrop {
+                        match s.dwm_backdrop {
+                            DwmBackdrop::Transparent => 104,
+                            DwmBackdrop::Acrylic => 96,
+                            DwmBackdrop::Mica => 136,
+                            DwmBackdrop::Solid => 255,
+                        }
+                    } else {
+                        255
+                    };
+                    bg_painter.rect_filled(
+                        body_rect,
+                        0.0,
+                        Color32::from_rgba_unmultiplied(
+                            s.bg_tint[0],
+                            s.bg_tint[1],
+                            s.bg_tint[2],
+                            tint_alpha,
+                        ),
+                    );
+                }
             }
         }
 
         // 2. Frosted 40px Glass Top Header
-        let hdr_alpha = match self.glass_layout.background_mode {
-            GlassBackgroundMode::TransparentDesktop => 222,
-            GlassBackgroundMode::AcrylicGlass => 226,
-            GlassBackgroundMode::Wallpaper => 235,
+        let hdr_alpha = if allow_os_backdrop {
+            match self.glass_layout.background_mode {
+                GlassBackgroundMode::TransparentDesktop => 176,
+                GlassBackgroundMode::AcrylicGlass => 182,
+                GlassBackgroundMode::Wallpaper => match s.dwm_backdrop {
+                    DwmBackdrop::Solid => 235,
+                    _ => 188,
+                },
+            }
+        } else {
+            245
         };
         Panel::top("glass_top_bar")
             .exact_size(40.0)
@@ -339,10 +408,10 @@ impl RustsoundApp {
 
         let dragging_kind = self.active_panel_drag.as_ref().map(|d| d.kind);
 
-        // 3. Player Capsule / Bar (skipped inside main window when detached into its own OS viewport)
+        // 3. Player Capsule / Bar (skipped inside main window when detached or hosted in linked capsule OS window)
         if p_cfg.visible
-            && !self.linked_player_visible
             && !p_cfg.detached
+            && !self.linked_capsule_active
             && p_cfg.dock != DockEdge::Free
             && dragging_kind != Some(PanelKind::Player)
         {
@@ -647,6 +716,7 @@ impl RustsoundApp {
                             })
                             .inner_margin(Margin::same(10))
                             .show(ui, |ui| {
+                                ui.set_min_size(ui.available_size());
                                 if show_edit {
                                     self.draw_nav_edit_header(ui, accent, text_secondary, compact);
                                     ui.add_space(4.0);
@@ -673,7 +743,11 @@ impl RustsoundApp {
                             Pos2::new(edge - 5.0, panel.response.rect.top() + 10.0),
                             Pos2::new(edge + 5.0, panel.response.rect.bottom() - 10.0),
                         );
-                        let response = root_ui.interact(handle, Id::unique("sidebar_resize_left"), Sense::drag());
+                        let response = root_ui.interact(
+                            handle,
+                            Id::unique("sidebar_resize_left"),
+                            Sense::drag(),
+                        );
                         if response.hovered() || response.dragged() {
                             ctx.set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
                         }
@@ -681,7 +755,8 @@ impl RustsoundApp {
                             let dx = ctx.input(|i| i.pointer.delta().x);
                             if dx.abs() > 0.01 {
                                 let base = s.sidebar_width.min(max_width);
-                                self.theme.studio.sidebar_width = (base + dx).clamp(170.0, max_width);
+                                self.theme.studio.sidebar_width =
+                                    (base + dx).clamp(170.0, max_width);
                             }
                         }
                         if response.drag_stopped() {
@@ -713,6 +788,7 @@ impl RustsoundApp {
                                 })
                                 .inner_margin(Margin::same(10))
                                 .show(ui, |ui| {
+                                    ui.set_min_size(ui.available_size());
                                     if show_edit {
                                         self.draw_nav_edit_header(
                                             ui,
@@ -730,7 +806,7 @@ impl RustsoundApp {
                                         text_secondary,
                                         surface_btn,
                                         surface_hover,
-                            s.button_rounding.clamp(6.0, 10.0),
+                                        s.button_rounding.clamp(6.0, 10.0),
                                     );
                                 })
                                 .response;
@@ -743,7 +819,8 @@ impl RustsoundApp {
                         Pos2::new(edge - 5.0, panel.response.rect.top() + 6.0),
                         Pos2::new(edge + 5.0, panel.response.rect.bottom() - 6.0),
                     );
-                    let response = root_ui.interact(handle, Id::unique("sidebar_resize_right"), Sense::drag());
+                    let response =
+                        root_ui.interact(handle, Id::unique("sidebar_resize_right"), Sense::drag());
                     if response.hovered() || response.dragged() {
                         ctx.set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
                     }
@@ -801,14 +878,23 @@ impl RustsoundApp {
                                             NavPage::Search,
                                             NavPage::Settings,
                                         ];
-                                        let animate =
-                                            !self.hub.prefs.performance_profile.is_lite();
+                                        let animate = !self.hub.prefs.performance_profile.is_lite();
                                         let dt = ui.input(|i| i.unstable_dt).clamp(0.001, 0.05);
                                         let h_pill_id = Id::unique(("gd_tb_pill_anim", is_top));
-                                        if let Some((px, pw)) = ui.ctx().data(|d| d.get_temp::<(f32, f32)>(h_pill_id)) {
-                                            let pill_y = ui.available_rect_before_wrap().center().y - 15.0;
-                                            let pr = Rect::from_min_size(Pos2::new(px, pill_y), Vec2::new(pw, 30.0));
-                                            ui.painter().rect_filled(pr, CornerRadius::same(s.button_rounding as u8), surface_hover);
+                                        if let Some((px, pw)) =
+                                            ui.ctx().data(|d| d.get_temp::<(f32, f32)>(h_pill_id))
+                                        {
+                                            let pill_y =
+                                                ui.available_rect_before_wrap().center().y - 15.0;
+                                            let pr = Rect::from_min_size(
+                                                Pos2::new(px, pill_y),
+                                                Vec2::new(pw, 30.0),
+                                            );
+                                            ui.painter().rect_filled(
+                                                pr,
+                                                CornerRadius::same(s.button_rounding as u8),
+                                                surface_hover,
+                                            );
                                         }
                                         let mut active_rect: Option<Rect> = None;
                                         for nav in h_navs {
@@ -834,19 +920,38 @@ impl RustsoundApp {
                                             }
                                         }
                                         if let Some(tr) = active_rect {
-                                            let prev: Option<(f32, f32)> = ui.ctx().data(|d| d.get_temp(h_pill_id));
+                                            let prev: Option<(f32, f32)> =
+                                                ui.ctx().data(|d| d.get_temp(h_pill_id));
                                             let (nx, nw) = match prev {
                                                 Some((px, pw)) if animate => (
-                                                    crate::anim::exp_smooth(px, tr.left(), 19.0, dt),
-                                                    crate::anim::exp_smooth(pw, tr.width(), 19.0, dt),
+                                                    crate::anim::exp_smooth(
+                                                        px,
+                                                        tr.left(),
+                                                        19.0,
+                                                        dt,
+                                                    ),
+                                                    crate::anim::exp_smooth(
+                                                        pw,
+                                                        tr.width(),
+                                                        19.0,
+                                                        dt,
+                                                    ),
                                                 ),
                                                 _ => (tr.left(), tr.width()),
                                             };
-                                            let settled = (nx - tr.left()).abs() < 0.35 && (nw - tr.width()).abs() < 0.35;
-                                            let (fx, fw) = if settled { (tr.left(), tr.width()) } else { (nx, nw) };
-                                            ui.ctx().data_mut(|d| d.insert_temp(h_pill_id, (fx, fw)));
+                                            let settled = (nx - tr.left()).abs() < 0.35
+                                                && (nw - tr.width()).abs() < 0.35;
+                                            let (fx, fw) = if settled {
+                                                (tr.left(), tr.width())
+                                            } else {
+                                                (nx, nw)
+                                            };
+                                            ui.ctx()
+                                                .data_mut(|d| d.insert_temp(h_pill_id, (fx, fw)));
                                             if !settled {
-                                                ui.ctx().request_repaint_after(std::time::Duration::from_millis(16));
+                                                ui.ctx().request_repaint_after(
+                                                    std::time::Duration::from_millis(16),
+                                                );
                                             }
                                         }
                                     });
@@ -1109,8 +1214,8 @@ impl RustsoundApp {
 
         // 8. Floating (`DockEdge::Free`) OR Actively Dragged Panels (smooth live movement + 8-edge resizing)
         if p_cfg.visible
-            && !self.linked_player_visible
             && !p_cfg.detached
+            && !self.linked_capsule_active
             && (p_cfg.dock == DockEdge::Free || dragging_kind == Some(PanelKind::Player))
         {
             let is_dragging_this = dragging_kind == Some(PanelKind::Player);
@@ -2043,6 +2148,7 @@ impl RustsoundApp {
         let mut cur_dock = self.glass_layout.panel(kind).dock;
         let is_edit = self.glass_layout.edit_mode;
         let mut chosen_dock: Option<DockEdge> = None;
+        let mut pop_out_linked = false;
         let mut reset_ext = false;
         let mut toggle_edit = false;
         let mut hide_panel = false;
@@ -2071,6 +2177,16 @@ impl RustsoundApp {
             }
             if kind == PanelKind::Player {
                 ui.separator();
+                if ui
+                    .button(loc(
+                        "Pop out to separate capsule window",
+                        "Вынести в отдельное окно-капсулу",
+                    ))
+                    .clicked()
+                {
+                    pop_out_linked = true;
+                    ui.close();
+                }
                 if ui
                     .button(loc("Full Capsule Width", "Во всю ширину"))
                     .clicked()
@@ -2115,6 +2231,13 @@ impl RustsoundApp {
                 self.theme.studio.player_style = PlayerStyle::FloatingIsland;
                 self.save_theme();
             }
+            *layout_changed = true;
+        }
+        if pop_out_linked {
+            self.glass_layout.linked_capsule.enabled = true;
+            let p = self.glass_layout.panel_mut(PanelKind::Player);
+            p.detached = false;
+            p.dynamic_island = false;
             *layout_changed = true;
         }
         if reset_ext {
@@ -2188,7 +2311,12 @@ impl RustsoundApp {
         });
     }
 
-    pub(super) fn draw_nav_edit_grip(&mut self, ui: &mut Ui, accent: Color32, text_secondary: Color32) {
+    pub(super) fn draw_nav_edit_grip(
+        &mut self,
+        ui: &mut Ui,
+        accent: Color32,
+        text_secondary: Color32,
+    ) {
         let (rect, resp) = ui.allocate_exact_size(Vec2::new(22.0, 16.0), Sense::click_and_drag());
         let col = if resp.hovered() || resp.dragged() {
             accent

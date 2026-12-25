@@ -29,7 +29,7 @@ pub enum TrayCommand {
     PrevTrack,
     TogglePlayPause,
     NextTrack,
-    LikeCurrentTrack,
+    LikeCurrentTrack(u64),
     ToggleMiniPlayer,
     Quit,
 }
@@ -41,7 +41,7 @@ pub struct TrayMenuSnapshot {
     pub is_playing: bool,
     pub is_liked: bool,
     pub is_russian: bool,
-    pub accent_rgb: [u8; 3],
+    pub like_target: Option<u64>,
 }
 
 impl Default for TrayMenuSnapshot {
@@ -52,7 +52,7 @@ impl Default for TrayMenuSnapshot {
             is_playing: false,
             is_liked: false,
             is_russian: true,
-            accent_rgb: [255, 85, 0],
+            like_target: None,
         }
     }
 }

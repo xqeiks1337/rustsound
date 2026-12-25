@@ -709,11 +709,22 @@ pub fn render_dsp_drawer(
                                     if toggle_row_with_help(
                                         ui,
                                         "dsp_wasapi",
-                                        "WASAPI Exclusive",
-                                        loc(
-                                            "Prefer low-latency exclusive audio output when available.",
-                                            "Предпочитать эксклюзивный вывод WASAPI с минимальной задержкой (с авто-откатом).",
-                                        ),
+                                        if cfg!(target_os = "windows") {
+                                            "WASAPI Exclusive"
+                                        } else {
+                                            loc("Exclusive Output (Windows only)", "Эксклюзивный вывод (только Windows)")
+                                        },
+                                        if cfg!(target_os = "windows") {
+                                            loc(
+                                                "Prefer low-latency exclusive audio output when available.",
+                                                "Предпочитать эксклюзивный вывод WASAPI с минимальной задержкой (с авто-откатом).",
+                                            )
+                                        } else {
+                                            loc(
+                                                "Uses WASAPI Exclusive on Windows; PipeWire/PulseAudio/ALSA manage latency automatically on Linux.",
+                                                "Использует WASAPI Exclusive на Windows; на Linux задержкой управляет PipeWire/PulseAudio/ALSA.",
+                                            )
+                                        },
                                         &mut cfg.wasapi_exclusive,
                                         accent,
                                         text_p,

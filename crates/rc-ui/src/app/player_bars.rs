@@ -191,15 +191,90 @@ impl RustsoundApp {
                         Color32::TRANSPARENT
                     },
                     hover_bg,
-                    text_secondary,
+                    if self.dsp_open {
+                        scrubber_accent
+                    } else {
+                        text_secondary
+                    },
                     text_primary,
                     6.0,
                 )
+                .on_hover_text(loc("Equalizer & DSP", "Эквалайзер и DSP"))
                 .clicked()
                 {
                     self.dsp_open = !self.dsp_open;
                 }
+                if icon_btn(
+                    ui,
+                    "vpl_sleep",
+                    Icon::Moon,
+                    Vec2::splat(26.0),
+                    13.0,
+                    if self.sleep_timer_open || snap.sleep_remaining_secs.is_some() {
+                        hover_bg
+                    } else {
+                        Color32::TRANSPARENT
+                    },
+                    hover_bg,
+                    if snap.sleep_remaining_secs.is_some() {
+                        scrubber_accent
+                    } else {
+                        text_secondary
+                    },
+                    text_primary,
+                    6.0,
+                )
+                .on_hover_text(loc("Sleep timer", "Таймер сна"))
+                .clicked()
+                {
+                    self.sleep_timer_open = !self.sleep_timer_open;
+                }
+                if icon_btn(
+                    ui,
+                    "vpl_queue",
+                    Icon::Queue,
+                    Vec2::splat(26.0),
+                    13.5,
+                    if self.glass_layout.panel(PanelKind::Queue).visible {
+                        hover_bg
+                    } else {
+                        Color32::TRANSPARENT
+                    },
+                    hover_bg,
+                    text_secondary,
+                    text_primary,
+                    6.0,
+                )
+                .on_hover_text(loc("Queue", "Очередь"))
+                .clicked()
+                {
+                    let q = self.glass_layout.panel_mut(PanelKind::Queue);
+                    q.visible = !q.visible;
+                    let _ = self
+                        .hub
+                        .api
+                        .storage()
+                        .set_json("glass_layout_v1", &self.glass_layout);
+                }
                 if let Some(ref tr) = snap.current_track {
+                    if !tr.is_local()
+                        && icon_btn(
+                            ui,
+                            "vpl_add_pl",
+                            Icon::ListPlus,
+                            Vec2::splat(26.0),
+                            13.5,
+                            Color32::TRANSPARENT,
+                            hover_bg,
+                            text_secondary,
+                            text_primary,
+                            6.0,
+                        )
+                        .on_hover_text(loc("Add to playlist", "Добавить в плейлист"))
+                        .clicked()
+                    {
+                        self.hub.add_to_playlist_track = Some(tr.clone());
+                    }
                     let liked = self.hub.liked_ids.contains(&tr.id);
                     if self.hub.is_like_pending(tr.id) {
                         ui.add(egui::Spinner::new().size(15.0))
@@ -804,8 +879,8 @@ impl RustsoundApp {
                 6.0,
             )
             .on_hover_text(loc(
-                "Lyrics & Whisper local timestamps (F11 for Zen)",
-                "Текст трека и таймкоды Whisper (F11 — полноэкранный режим)",
+                "Lyrics & timestamp editor (F11 for Zen)",
+                "Текст трека и редактор таймкодов (F11 — полноэкранный режим)",
             ))
             .clicked()
             {

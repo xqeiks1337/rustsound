@@ -48,7 +48,7 @@ fn parse_simple_toml(src: &str) -> HashMap<String, String> {
     map
 }
 
-/// Detects the Windows user display locale (`ru-*` -> `"ru"`, otherwise `"en"`).
+/// Detects the OS user display locale (`ru*` -> `"ru"`, otherwise `"en"`).
 pub fn detect_system_locale_code() -> &'static str {
     #[cfg(target_os = "windows")]
     {
@@ -59,6 +59,20 @@ pub fn detect_system_locale_code() -> &'static str {
             let s = String::from_utf16_lossy(&buf[..(len as usize - 1)]).to_ascii_lowercase();
             if s.starts_with("ru") {
                 return "ru";
+            }
+        }
+    }
+    #[cfg(unix)]
+    {
+        for var in ["LC_ALL", "LC_MESSAGES", "LANG"] {
+            if let Ok(val) = std::env::var(var) {
+                let lc = val.trim().to_ascii_lowercase();
+                if lc.starts_with("ru") {
+                    return "ru";
+                }
+                if !lc.is_empty() && lc != "c" && lc != "posix" {
+                    return "en";
+                }
             }
         }
     }

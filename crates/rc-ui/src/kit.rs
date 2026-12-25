@@ -402,6 +402,58 @@ pub fn pill_btn(
     resp
 }
 
+#[allow(clippy::too_many_arguments)]
+fn draw_segmented_items<T: Copy + PartialEq>(
+    ui: &mut Ui,
+    current: &mut T,
+    options: &[(T, &str)],
+    active_bg: Color32,
+    fg: Color32,
+    active_fg: Color32,
+    radius: f32,
+) -> bool {
+    let mut changed = false;
+    for &(val, label) in options {
+        let active = *current == val;
+        let galley = ui.painter().layout_no_wrap(
+            label.to_string(),
+            font_medium(12.0),
+            if active { active_fg } else { fg },
+        );
+        let w = galley.size().x + 20.0;
+        let (r, resp) = ui.allocate_exact_size(Vec2::new(w, 26.0), Sense::click());
+        if resp.hovered() {
+            ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+        }
+        if active {
+            ui.painter().rect_filled(
+                r,
+                CornerRadius::same((radius - 2.0).max(4.0) as u8),
+                active_bg,
+            );
+        } else if resp.hovered() {
+            ui.painter().rect_filled(
+                r,
+                CornerRadius::same((radius - 2.0).max(4.0) as u8),
+                Color32::from_rgba_unmultiplied(255, 255, 255, 14),
+            );
+        }
+        ui.painter().galley(
+            Pos2::new(
+                r.center().x - galley.size().x * 0.5,
+                r.center().y - galley.size().y * 0.5,
+            ),
+            galley,
+            if active { active_fg } else { fg },
+        );
+        if resp.clicked() && !active {
+            *current = val;
+            changed = true;
+        }
+    }
+    changed
+}
+
 /// Сегментный переключатель (как в Apple Settings / Figma) вместо `radio_value`.
 #[allow(clippy::too_many_arguments)]
 pub fn segmented_bar<T: Copy + PartialEq>(
@@ -422,44 +474,33 @@ pub fn segmented_bar<T: Copy + PartialEq>(
         .show(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 2.0;
-                for &(val, label) in options {
-                    let active = *current == val;
-                    let galley = ui.painter().layout_no_wrap(
-                        label.to_string(),
-                        font_medium(12.0),
-                        if active { active_fg } else { fg },
-                    );
-                    let w = galley.size().x + 20.0;
-                    let (r, resp) = ui.allocate_exact_size(Vec2::new(w, 26.0), Sense::click());
-                    if resp.hovered() {
-                        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
-                    }
-                    if active {
-                        ui.painter().rect_filled(
-                            r,
-                            CornerRadius::same((radius - 2.0).max(4.0) as u8),
-                            active_bg,
-                        );
-                    } else if resp.hovered() {
-                        ui.painter().rect_filled(
-                            r,
-                            CornerRadius::same((radius - 2.0).max(4.0) as u8),
-                            Color32::from_rgba_unmultiplied(255, 255, 255, 14),
-                        );
-                    }
-                    ui.painter().galley(
-                        Pos2::new(
-                            r.center().x - galley.size().x * 0.5,
-                            r.center().y - galley.size().y * 0.5,
-                        ),
-                        galley,
-                        if active { active_fg } else { fg },
-                    );
-                    if resp.clicked() && !active {
-                        *current = val;
-                        changed = true;
-                    }
-                }
+                changed = draw_segmented_items(ui, current, options, active_bg, fg, active_fg, radius);
+            });
+        });
+    changed
+}
+
+/// Сегментный переключатель с переносом строк для длинных списков и узких окон.
+#[allow(clippy::too_many_arguments)]
+pub fn segmented_bar_wrapped<T: Copy + PartialEq>(
+    ui: &mut Ui,
+    current: &mut T,
+    options: &[(T, &str)],
+    bg: Color32,
+    active_bg: Color32,
+    fg: Color32,
+    active_fg: Color32,
+    radius: f32,
+) -> bool {
+    let mut changed = false;
+    Frame::new()
+        .fill(bg)
+        .corner_radius(CornerRadius::same(radius as u8))
+        .inner_margin(Margin::same(3))
+        .show(ui, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = Vec2::new(2.0, 2.0);
+                changed = draw_segmented_items(ui, current, options, active_bg, fg, active_fg, radius);
             });
         });
     changed
@@ -682,4 +723,150 @@ pub fn lerp_color(a: Color32, b: Color32, t: f32) -> Color32 {
         mix(a.b(), b.b()),
         mix(a.a(), b.a()),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::fonts::{FontPreset, install_fonts};
+
+    fn run_layout_pass(width: f32, mut build: impl FnMut(&mut Ui)) -> Rect {
+        let ctx = egui::Context::default();
+        install_fonts(&ctx, FontPreset::Inter, None);
+        let input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(width, 900.0))),
+            ..Default::default()
+        };
+        let mut inner_rect = Rect::NOTHING;
+        let mut out = ctx.run_ui(input, |ui| {
+            ui.set_max_width(width);
+            inner_rect = ui
+                .scope(|ui| {
+                    build(ui);
+                })
+                .response
+                .rect;
+        });
+        out.textures_delta.clear();
+        inner_rect
+    }
+
+    #[test]
+    fn network_segmented_bars_wrap_without_overflow_and_pill_buttons_fit() {
+        let ctx = egui::Context::default();
+        install_fonts(&ctx, FontPreset::Inter, None);
+        let input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(800.0, 600.0))),
+            ..Default::default()
+        };
+        let mut out = ctx.run_ui(input, |ui| {
+            for (name, label, min_w) in [
+                ("acc_en", "Reset browser profile", 152.0f32),
+                ("acc_ru", "Сбросить профиль", 152.0f32),
+                ("ovr_en", "Reset browser profile", 204.0f32),
+                ("ovr_ru", "Сбросить профиль браузера", 204.0f32),
+            ] {
+                let g = ui
+                    .painter()
+                    .layout_no_wrap(label.to_string(), font_semibold(13.0), Color32::WHITE);
+                let resp = pill_btn(
+                    ui,
+                    name,
+                    label,
+                    Some(Icon::Trash),
+                    Vec2::new(min_w, 32.0),
+                    Color32::DARK_GRAY,
+                    Color32::GRAY,
+                    Color32::WHITE,
+                    None,
+                    8.0,
+                );
+                assert!(
+                    resp.rect.width() >= g.size().x + 22.0 + 30.0 - 0.01,
+                    "{name} too narrow: rect={} text={}",
+                    resp.rect.width(),
+                    g.size().x
+                );
+                assert!(resp.rect.width() >= min_w);
+                assert!(resp.rect.height() >= 32.0);
+            }
+        });
+        out.textures_delta.clear();
+
+        for (lang, opts) in [
+            (
+                "en",
+                [
+                    (0u8, "Auto Anti-Block (Smart Probe)"),
+                    (1, "Upstream Proxy (SOCKS5 / HTTP)"),
+                    (2, "WS Proxy"),
+                    (3, "Direct Connection"),
+                ],
+            ),
+            (
+                "ru",
+                [
+                    (0u8, "Авто-обход (умный подбор)"),
+                    (1, "Внешний прокси (SOCKS5 / HTTP)"),
+                    (2, "WS Proxy"),
+                    (3, "Прямое подключение"),
+                ],
+            ),
+        ] {
+            for w in [724.0f32, 524.0, 354.0] {
+                let r_wrapped = run_layout_pass(w, |ui| {
+                    let mut cur = 0u8;
+                    segmented_bar_wrapped(
+                        ui,
+                        &mut cur,
+                        &opts,
+                        Color32::BLACK,
+                        Color32::GRAY,
+                        Color32::WHITE,
+                        Color32::WHITE,
+                        8.0,
+                    );
+                });
+                assert!(
+                    r_wrapped.right() <= w + 0.5,
+                    "mode selector ({lang}) overflows width {w}: right={}",
+                    r_wrapped.right()
+                );
+            }
+        }
+
+        let strats = [
+            (0u8, "Auto"),
+            (1, "KeyShare"),
+            (2, "SNI 1-Byte"),
+            (3, "Header+SNI"),
+            (4, "SNI Multi"),
+            (5, "SNI Micro"),
+            (6, "TLS Split"),
+            (7, "TLS Micro"),
+            (8, "TCP SNI"),
+            (9, "1-Byte"),
+            (10, "Off"),
+        ];
+        for w in [724.0f32, 524.0, 354.0] {
+            let r = run_layout_pass(w, |ui| {
+                let mut cur = 0u8;
+                segmented_bar_wrapped(
+                    ui,
+                    &mut cur,
+                    &strats,
+                    Color32::BLACK,
+                    Color32::GRAY,
+                    Color32::WHITE,
+                    Color32::WHITE,
+                    7.0,
+                );
+            });
+            assert!(
+                r.right() <= w + 0.5,
+                "strategy selector overflows width {w}: right={}",
+                r.right()
+            );
+        }
+    }
 }

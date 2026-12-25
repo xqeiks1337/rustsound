@@ -12,6 +12,10 @@ pub enum NetMode {
     Direct,
     /// Route all SoundCloud traffic through a user-provided SOCKS5 / HTTP proxy.
     UpstreamProxy,
+    /// Legacy saved setting; rejected because MTProto only carries Telegram traffic.
+    MtprotoProxy,
+    /// WebSocket tunnel proxy (wss://host:port — tunnels TCP over WebSocket for CDN/CF bypass).
+    WsProxy,
 }
 
 /// User-space TLS ClientHello desync / fragmentation strategy (zero drivers, no admin privileges).
@@ -26,6 +30,12 @@ pub enum DesyncStrategy {
     TlsRecordMicro,
     /// Multi-record TLS fragmentation right across SNI boundaries & quarters with minimal jittered pauses.
     TlsSniMultiRecord,
+    /// Combined TLS header TCP split (`0x16` + rest) and multi-record SNI fragmentation with jittered pauses.
+    TlsHeaderSplitSni,
+    /// Valid 1-byte TLS records across the entire SNI hostname so no record or TCP segment holds a domain fragment.
+    TlsSni1ByteRecord,
+    /// Hybrid split: TLS header `0x16` + SNI boundaries + TLS 1.3 `key_share` (`0x0033`) extension split.
+    TlsKeyShareSplit,
     /// Single TLS record split across TCP segments at (2, sni_mid) with 20ms flush gap.
     SplitSni,
     /// Classic 1-byte TCP split + SNI split with 25ms flush gap.
@@ -43,6 +53,9 @@ impl DesyncStrategy {
             Self::TlsRecordSplit => "TLS Record Split (SNI)",
             Self::TlsRecordMicro => "TLS Multi-Record (1+5+SNI)",
             Self::TlsSniMultiRecord => "TLS SNI Boundary Multi-Split",
+            Self::TlsHeaderSplitSni => "TLS Header+SNI Hybrid Split",
+            Self::TlsSni1ByteRecord => "TLS SNI 1-Byte Records",
+            Self::TlsKeyShareSplit => "TLS KeyShare+SNI Hybrid Split",
             Self::SplitSni => "TCP Split SNI + Delay",
             Self::Split1Byte => "TCP 1-Byte Split + Delay",
             Self::MicroChunks(_) => "SNI Micro-Chunks",
@@ -53,7 +66,11 @@ impl DesyncStrategy {
     /// Concrete strategies tested in order/parallel during Auto-Probe.
     pub fn all_probe_candidates() -> &'static [DesyncStrategy] {
         &[
+            DesyncStrategy::TlsKeyShareSplit,
+            DesyncStrategy::TlsSni1ByteRecord,
+            DesyncStrategy::TlsHeaderSplitSni,
             DesyncStrategy::TlsSniMultiRecord,
+            DesyncStrategy::MicroChunks(2),
             DesyncStrategy::TlsRecordSplit,
             DesyncStrategy::TlsRecordMicro,
             DesyncStrategy::SplitSni,
@@ -98,6 +115,21 @@ pub struct NetConfig {
     /// Data Saver mode (64–128 kbps): prefer compact Opus 64kbps streams for mobile hotspots.
     #[serde(default)]
     pub data_saver_mode: bool,
+    /// Legacy MTProto address, retained only to deserialize existing settings.
+    #[serde(default)]
+    pub mtproto_proxy: Option<String>,
+    /// WebSocket tunnel proxy pool: one or more comma-separated `wss://host:port/path` endpoints.
+    #[serde(default)]
+    pub ws_proxy: Option<String>,
+    /// Allow falling back to direct/AutoAntiBlock TCP if all WS proxy endpoints fail or redirect.
+    #[serde(default)]
+    pub ws_fallback_direct: bool,
+    /// Optional host-to-IP pins (like tg-ws-proxy `--dc-ip`), tried before DoH/system DNS.
+    #[serde(default)]
+    pub pinned_ips: std::collections::BTreeMap<String, String>,
+    /// Optional user-provided custom HTTPS DoH endpoint URL (JSON `dns-json` format).
+    #[serde(default)]
+    pub custom_doh_url: Option<String>,
 }
 
 fn default_bridge_port() -> u16 {
@@ -122,6 +154,11 @@ impl Default for NetConfig {
             timeout_secs: 16,
             auto_refresh_routes: true,
             data_saver_mode: false,
+            mtproto_proxy: None,
+            ws_proxy: None,
+            ws_fallback_direct: false,
+            pinned_ips: std::collections::BTreeMap::new(),
+            custom_doh_url: None,
         }
     }
 }

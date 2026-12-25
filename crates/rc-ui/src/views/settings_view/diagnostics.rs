@@ -1,6 +1,443 @@
 use super::*;
 use rc_ui_core::perf::{PerfTelemetry, SupportReportContext};
 
+#[cfg(target_os = "linux")]
+mod linux_probes {
+    use std::process::Command;
+    use std::sync::{Arc, Mutex};
+    use std::time::{Duration, Instant};
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum ProbeStatus {
+        Ok,
+        Warn,
+        Missing,
+    }
+
+    #[derive(Debug, Clone)]
+    pub struct ProbeItem {
+        pub name: &'static str,
+        pub status: ProbeStatus,
+        pub detail: String,
+    }
+
+    #[derive(Default)]
+    struct ProbeCache {
+        items: Vec<ProbeItem>,
+        updated: Option<Instant>,
+        pending: bool,
+    }
+
+    pub fn cached_or_spawn(ctx: &egui::Context, force_refresh: bool) -> (Vec<ProbeItem>, bool) {
+        let id = egui::Id::unique("linux_env_diag_probes");
+        let shared = ctx.data_mut(|d| {
+            d.get_temp_mut_or_insert_with(id, || Arc::new(Mutex::new(ProbeCache::default())))
+                .clone()
+        });
+        let mut guard = shared.lock().unwrap_or_else(|e| e.into_inner());
+        let stale = guard
+            .updated
+            .is_none_or(|t| t.elapsed() >= Duration::from_secs(60));
+        if !guard.pending && (force_refresh || stale) {
+            guard.pending = true;
+            let shared_bg = shared.clone();
+            let ctx_bg = ctx.clone();
+            let _ = std::thread::Builder::new()
+                .name("rc-linux-diag-probe".into())
+                .spawn(move || {
+                    let items = run_all_probes();
+                    let mut g = shared_bg.lock().unwrap_or_else(|e| e.into_inner());
+                    g.items = items;
+                    g.updated = Some(Instant::now());
+                    g.pending = false;
+                    ctx_bg.request_repaint();
+                });
+        }
+        (guard.items.clone(), guard.pending)
+    }
+
+    pub fn format_for_report(items: &[ProbeItem]) -> String {
+        let mut out = String::from("\n--- Linux Environment Probes ---\n");
+        if items.is_empty() {
+            out.push_str("(probing...)\n");
+            return out;
+        }
+        for item in items {
+            let tag = match item.status {
+                ProbeStatus::Ok => "OK",
+                ProbeStatus::Warn => "WARN",
+                ProbeStatus::Missing => "MISSING",
+            };
+            out.push_str(&format!("[{tag}] {}: {}\n", item.name, item.detail));
+        }
+        out
+    }
+
+    fn run_all_probes() -> Vec<ProbeItem> {
+        let (secret_svc, sni_watcher, portal_gs) = probe_dbus_services();
+        vec![
+            probe_ffmpeg_pair(),
+            secret_svc,
+            sni_watcher,
+            portal_gs,
+            probe_audio_server(),
+            probe_display_and_gpu(),
+        ]
+    }
+
+    fn probe_cmd_version(bin: &str) -> Option<String> {
+        let out = Command::new(bin).arg("-version").output().ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        let first = String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .next()
+            .unwrap_or("")
+            .to_string();
+        let ver = first
+            .split_whitespace()
+            .nth(2)
+            .unwrap_or("ok")
+            .chars()
+            .take(24)
+            .collect::<String>();
+        Some(ver)
+    }
+
+    fn probe_ffmpeg_pair() -> ProbeItem {
+        let ffmpeg = probe_cmd_version("ffmpeg");
+        let ffprobe = probe_cmd_version("ffprobe");
+        match (ffmpeg, ffprobe) {
+            (Some(fv), Some(pv)) => ProbeItem {
+                name: "ffmpeg / ffprobe",
+                status: ProbeStatus::Ok,
+                detail: format!("ffmpeg {fv}, ffprobe {pv}"),
+            },
+            (Some(fv), None) => ProbeItem {
+                name: "ffmpeg / ffprobe",
+                status: ProbeStatus::Warn,
+                detail: format!("ffmpeg {fv}, ffprobe missing"),
+            },
+            (None, Some(pv)) => ProbeItem {
+                name: "ffmpeg / ffprobe",
+                status: ProbeStatus::Warn,
+                detail: format!("ffmpeg missing, ffprobe {pv}"),
+            },
+            (None, None) => ProbeItem {
+                name: "ffmpeg / ffprobe",
+                status: ProbeStatus::Missing,
+                detail: "missing (live video wallpapers disabled)".into(),
+            },
+        }
+    }
+
+    fn probe_dbus_services() -> (ProbeItem, ProbeItem, ProbeItem) {
+        let fallback = (
+            ProbeItem {
+                name: "Secret Service",
+                status: ProbeStatus::Missing,
+                detail: "session D-Bus unavailable (using 0600 keyfile)".into(),
+            },
+            ProbeItem {
+                name: "StatusNotifierWatcher",
+                status: ProbeStatus::Missing,
+                detail: "session D-Bus unavailable".into(),
+            },
+            ProbeItem {
+                name: "GlobalShortcuts Portal",
+                status: ProbeStatus::Missing,
+                detail: "session D-Bus unavailable".into(),
+            },
+        );
+        let Ok(rt) = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+        else {
+            return fallback;
+        };
+        rt.block_on(async move {
+            let Ok(Ok(conn)) =
+                tokio::time::timeout(Duration::from_millis(1200), zbus::Connection::session()).await
+            else {
+                return fallback;
+            };
+            let has_owner = |name: &'static str| {
+                let c = conn.clone();
+                async move {
+                    tokio::time::timeout(
+                        Duration::from_millis(800),
+                        c.call_method(
+                            Some("org.freedesktop.DBus"),
+                            "/org/freedesktop/DBus",
+                            Some("org.freedesktop.DBus"),
+                            "NameHasOwner",
+                            &(name,),
+                        ),
+                    )
+                    .await
+                    .ok()
+                    .and_then(|r| r.ok())
+                    .and_then(|m| m.body().deserialize::<bool>().ok())
+                    .unwrap_or(false)
+                }
+            };
+
+            let activatable: Vec<String> = tokio::time::timeout(
+                Duration::from_millis(800),
+                conn.call_method(
+                    Some("org.freedesktop.DBus"),
+                    "/org/freedesktop/DBus",
+                    Some("org.freedesktop.DBus"),
+                    "ListActivatableNames",
+                    &(),
+                ),
+            )
+            .await
+            .ok()
+            .and_then(|r| r.ok())
+            .and_then(|m| m.body().deserialize::<Vec<String>>().ok())
+            .unwrap_or_default();
+            let is_activatable = |name: &str| activatable.iter().any(|n| n == name);
+
+            let secrets = if has_owner("org.freedesktop.secrets").await {
+                ProbeItem {
+                    name: "Secret Service",
+                    status: ProbeStatus::Ok,
+                    detail: "org.freedesktop.secrets active".into(),
+                }
+            } else if is_activatable("org.freedesktop.secrets") {
+                ProbeItem {
+                    name: "Secret Service",
+                    status: ProbeStatus::Warn,
+                    detail: "activatable (not running yet)".into(),
+                }
+            } else {
+                ProbeItem {
+                    name: "Secret Service",
+                    status: ProbeStatus::Warn,
+                    detail: "absent (using 0600 local keyfile)".into(),
+                }
+            };
+
+            let sni = if has_owner("org.kde.StatusNotifierWatcher").await {
+                ProbeItem {
+                    name: "StatusNotifierWatcher",
+                    status: ProbeStatus::Ok,
+                    detail: "tray watcher active".into(),
+                }
+            } else {
+                ProbeItem {
+                    name: "StatusNotifierWatcher",
+                    status: ProbeStatus::Warn,
+                    detail: "absent (hide-to-tray disabled)".into(),
+                }
+            };
+
+            let portal_running = has_owner("org.freedesktop.portal.Desktop").await;
+            let portal_item = if !portal_running && !is_activatable("org.freedesktop.portal.Desktop") {
+                ProbeItem {
+                    name: "GlobalShortcuts Portal",
+                    status: ProbeStatus::Missing,
+                    detail: "xdg-desktop-portal absent".into(),
+                }
+            } else {
+                let ver_opt = tokio::time::timeout(
+                    Duration::from_millis(1200),
+                    conn.call_method(
+                        Some("org.freedesktop.portal.Desktop"),
+                        "/org/freedesktop/portal/desktop",
+                        Some("org.freedesktop.DBus.Properties"),
+                        "Get",
+                        &("org.freedesktop.portal.GlobalShortcuts", "version"),
+                    ),
+                )
+                .await
+                .ok()
+                .and_then(|r| r.ok())
+                .and_then(|m| m.body().deserialize::<zbus::zvariant::OwnedValue>().ok())
+                .and_then(|v| u32::try_from(v).ok());
+                match ver_opt {
+                    Some(v) => ProbeItem {
+                        name: "GlobalShortcuts Portal",
+                        status: ProbeStatus::Ok,
+                        detail: format!("available (v{v})"),
+                    },
+                    None => ProbeItem {
+                        name: "GlobalShortcuts Portal",
+                        status: ProbeStatus::Warn,
+                        detail: "portal present without GlobalShortcuts".into(),
+                    },
+                }
+            };
+
+            (secrets, sni, portal_item)
+        })
+    }
+
+    fn probe_audio_server() -> ProbeItem {
+        let mut servers: Vec<&str> = Vec::new();
+        let runtime_dir = std::env::var_os("XDG_RUNTIME_DIR").map(std::path::PathBuf::from);
+        let pipewire_sock = runtime_dir
+            .as_ref()
+            .is_some_and(|d| d.join("pipewire-0").exists())
+            || std::env::var_os("PIPEWIRE_REMOTE").is_some();
+        let pactl_server = Command::new("pactl")
+            .arg("info")
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .and_then(|o| {
+                String::from_utf8_lossy(&o.stdout)
+                    .lines()
+                    .find_map(|l| l.strip_prefix("Server Name:").map(|s| s.trim().to_string()))
+            });
+
+        if pipewire_sock
+            || pactl_server
+                .as_deref()
+                .is_some_and(|s| s.to_ascii_lowercase().contains("pipewire"))
+        {
+            servers.push("PipeWire");
+        }
+        if runtime_dir
+            .as_ref()
+            .is_some_and(|d| d.join("pulse").join("native").exists())
+            || pactl_server
+                .as_deref()
+                .is_some_and(|s| s.to_ascii_lowercase().contains("pulseaudio"))
+        {
+            servers.push("PulseAudio");
+        }
+        let has_alsa_cards = std::fs::read_to_string("/proc/asound/cards")
+            .is_ok_and(|s| !s.trim().is_empty() && !s.contains("no soundcards"));
+        if has_alsa_cards {
+            servers.push("ALSA");
+        }
+
+        if servers.is_empty() {
+            ProbeItem {
+                name: "Audio Server",
+                status: ProbeStatus::Missing,
+                detail: "no PipeWire / PulseAudio / ALSA device found".into(),
+            }
+        } else {
+            let status = if servers.contains(&"PipeWire") || servers.contains(&"PulseAudio") {
+                ProbeStatus::Ok
+            } else {
+                ProbeStatus::Warn
+            };
+            ProbeItem {
+                name: "Audio Server",
+                status,
+                detail: servers.join(" + "),
+            }
+        }
+    }
+
+    fn probe_display_and_gpu() -> ProbeItem {
+        let wayland = std::env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty());
+        let x11 = std::env::var_os("DISPLAY").is_some_and(|v| !v.is_empty());
+        let proto = match (wayland, x11) {
+            (true, true) => "Wayland (XWayland)",
+            (true, false) => "Wayland",
+            (false, true) => "X11",
+            (false, false) => "Headless",
+        };
+        let safe_warp = std::env::args().any(|a| a == "--safe-warp")
+            || std::env::var("LIBGL_ALWAYS_SOFTWARE").is_ok_and(|v| v == "1");
+        if safe_warp {
+            return ProbeItem {
+                name: "Display / GPU",
+                status: ProbeStatus::Warn,
+                detail: format!("{proto} · llvmpipe (software)"),
+            };
+        }
+
+        let vulkan_line = Command::new("vulkaninfo")
+            .arg("--summary")
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .and_then(|o| {
+                let txt = String::from_utf8_lossy(&o.stdout);
+                txt.lines().find_map(|l| {
+                    let t = l.trim();
+                    t.strip_prefix("deviceName")
+                        .map(|r| {
+                            r.trim_start_matches(|c: char| c.is_whitespace() || c == '=' || c == ':')
+                                .to_string()
+                        })
+                })
+            });
+        if let Some(dev) = vulkan_line {
+            let is_sw = dev.to_ascii_lowercase().contains("llvmpipe")
+                || dev.to_ascii_lowercase().contains("lavapipe");
+            return ProbeItem {
+                name: "Display / GPU",
+                status: if is_sw {
+                    ProbeStatus::Warn
+                } else {
+                    ProbeStatus::Ok
+                },
+                detail: format!(
+                    "{proto} · {} ({dev})",
+                    if is_sw { "llvmpipe" } else { "Vulkan" }
+                ),
+            };
+        }
+
+        let has_libvulkan = [
+            "/usr/lib/x86_64-linux-gnu/libvulkan.so.1",
+            "/usr/lib/aarch64-linux-gnu/libvulkan.so.1",
+            "/usr/lib64/libvulkan.so.1",
+            "/usr/lib/libvulkan.so.1",
+        ]
+        .iter()
+        .any(|p| std::path::Path::new(p).exists());
+
+        if let Some(gl_renderer) = Command::new("glxinfo")
+            .arg("-B")
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .and_then(|o| {
+                String::from_utf8_lossy(&o.stdout).lines().find_map(|l| {
+                    let t = l.trim();
+                    t.strip_prefix("OpenGL renderer string:")
+                        .map(|r| r.trim().to_string())
+                })
+            })
+        {
+            let is_sw = gl_renderer.to_ascii_lowercase().contains("llvmpipe")
+                || gl_renderer.to_ascii_lowercase().contains("softpipe");
+            let backend = if is_sw {
+                "llvmpipe"
+            } else if has_libvulkan {
+                "Vulkan/GL"
+            } else {
+                "GL"
+            };
+            return ProbeItem {
+                name: "Display / GPU",
+                status: if is_sw {
+                    ProbeStatus::Warn
+                } else {
+                    ProbeStatus::Ok
+                },
+                detail: format!("{proto} · {backend} ({gl_renderer})"),
+            };
+        }
+
+        let backend = if has_libvulkan { "Vulkan/GL" } else { "GL" };
+        ProbeItem {
+            name: "Display / GPU",
+            status: ProbeStatus::Ok,
+            detail: format!("{proto} · {backend}"),
+        }
+    }
+}
+
 pub fn build_support_context(
     ctx: &egui::Context,
     hub: &DataHub,
@@ -36,8 +473,12 @@ pub fn build_support_context(
     };
     let launch_mode = if std::env::args().any(|a| a == "--safe-warp") {
         "safe-warp"
-    } else if std::env::args().any(|a| a == "--safe") {
-        "safe"
+    } else if std::env::args().any(|a| a == "--safe" || a == "--safe-mode") {
+        "safe-mode"
+    } else if std::env::args().any(|a| a == "--gl")
+        || std::env::var("RUSTSOUND_BACKEND").is_ok_and(|v| v.eq_ignore_ascii_case("gl"))
+    {
+        "gl"
     } else {
         "normal"
     };
@@ -49,7 +490,17 @@ pub fn build_support_context(
         ui_engine: format!("egui/wgpu ({ui_mode_label})"),
         launch_mode: launch_mode.to_string(),
         gpu_info: if launch_mode == "safe-warp" {
-            "Microsoft Basic Render Driver (WARP)".to_string()
+            if cfg!(target_os = "linux") {
+                "Software GL (llvmpipe)".to_string()
+            } else {
+                "Microsoft Basic Render Driver (WARP)".to_string()
+            }
+        } else if cfg!(target_os = "linux") {
+            if launch_mode == "gl" || launch_mode == "safe-mode" {
+                "wgpu/GL".to_string()
+            } else {
+                "wgpu/Vulkan-GL Hardware".to_string()
+            }
         } else {
             "wgpu/DX12-GL Hardware".to_string()
         },
@@ -206,8 +657,88 @@ pub fn render_diagnostics_card(
         ));
 
         ui.add_space(10.0);
+        #[cfg(target_os = "linux")]
+        let linux_probe_items = {
+            let force_recheck = ui.data(|d| d.get_temp::<bool>(egui::Id::unique("linux_diag_force_refresh"))).unwrap_or(false);
+            if force_recheck {
+                ui.data_mut(|d| d.remove::<bool>(egui::Id::unique("linux_diag_force_refresh")));
+            }
+            let (items, pending) = linux_probes::cached_or_spawn(ui.ctx(), force_recheck);
+            ui.horizontal(|ui| {
+                ui.label(txt_med(
+                    loc("Linux Environment Probes", "Проверки окружения Linux"),
+                    12.0,
+                    text_primary,
+                ));
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if pill_btn(
+                        ui,
+                        "diag_recheck_linux_probes",
+                        if pending {
+                            loc("Probing…", "Проверка…")
+                        } else {
+                            loc("Re-check", "Перепроверить")
+                        },
+                        Some(Icon::Refresh),
+                        Vec2::new(118.0, 24.0),
+                        seg_bg,
+                        seg_act,
+                        text_primary,
+                        None,
+                        6.0,
+                    )
+                    .clicked()
+                        && !pending
+                    {
+                        ui.data_mut(|d| {
+                            d.insert_temp(egui::Id::unique("linux_diag_force_refresh"), true);
+                        });
+                    }
+                });
+            });
+            ui.add_space(4.0);
+            if items.is_empty() {
+                ui.label(txt_reg(
+                    loc("Probing Linux subsystems…", "Опрос подсистем Linux…"),
+                    11.0,
+                    text_secondary,
+                ));
+            } else {
+                for row in items.chunks(3) {
+                    ui.columns(3, |cols| {
+                        for (idx, item) in row.iter().enumerate() {
+                            let col = match item.status {
+                                linux_probes::ProbeStatus::Ok => Color32::from_rgb(52, 211, 153),
+                                linux_probes::ProbeStatus::Warn => Color32::from_rgb(245, 180, 65),
+                                linux_probes::ProbeStatus::Missing => Color32::from_rgb(248, 113, 113),
+                            };
+                            Frame::new()
+                                .fill(Color32::from_rgba_unmultiplied(0, 0, 0, 56))
+                                .stroke(Stroke::new(1.0, card_stroke))
+                                .corner_radius(CornerRadius::same(8))
+                                .inner_margin(Margin::symmetric(8, 6))
+                                .show(&mut cols[idx], |ui| {
+                                    ui.label(txt_reg(item.name, 10.5, text_secondary));
+                                    ui.label(txt_med(&item.detail, 10.8, col));
+                                });
+                        }
+                    });
+                    ui.add_space(4.0);
+                }
+            }
+            ui.add_space(6.0);
+            items
+        };
+
         let report_ctx = build_support_context(ui.ctx(), hub, audio, ui_mode_label);
+        #[cfg(not(target_os = "linux"))]
         let report_text = perf.build_support_report(&report_ctx);
+        #[cfg(target_os = "linux")]
+        let report_text = {
+            let mut txt = perf.build_support_report(&report_ctx);
+            txt.push_str(&linux_probes::format_for_report(&linux_probe_items));
+            txt
+        };
 
         ui.horizontal_wrapped(|ui| {
             if pill_btn(

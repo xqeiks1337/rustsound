@@ -24,7 +24,14 @@ tracing.workspace = true
 parking_lot.workspace = true
 url.workspace = true
 flate2.workspace = true
+brotli-decompressor.workspace = true
 base64.workspace = true
+futures-util = { workspace = true, features = ["sink"] }
+tokio-tungstenite = { version = "0.28", features = ["rustls-tls-webpki-roots"] }
+cookie_store = "0.22"
 
 [target.'cfg(windows)'.dependencies]
 windows-sys.workspace = true
+
+[dev-dependencies]
+hyper = { version = "1", features = ["server", "http2"] }

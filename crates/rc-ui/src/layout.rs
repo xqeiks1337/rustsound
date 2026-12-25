@@ -109,6 +109,115 @@ pub struct LayoutProfile {
     pub panels: HashMap<PanelKind, PanelLayoutConfig>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+pub enum LinkedCapsuleSide {
+    #[default]
+    Bottom,
+    Top,
+    Left,
+    Right,
+}
+
+impl LinkedCapsuleSide {
+    pub fn is_vertical(self) -> bool {
+        matches!(self, Self::Left | Self::Right)
+    }
+
+    pub fn all() -> [Self; 4] {
+        [Self::Bottom, Self::Top, Self::Left, Self::Right]
+    }
+
+    pub fn label_ru(self) -> &'static str {
+        match self {
+            Self::Bottom => "Снизу",
+            Self::Top => "Сверху",
+            Self::Left => "Слева",
+            Self::Right => "Справа",
+        }
+    }
+
+    pub fn label_en(self) -> &'static str {
+        match self {
+            Self::Bottom => "Bottom",
+            Self::Top => "Top",
+            Self::Left => "Left",
+            Self::Right => "Right",
+        }
+    }
+}
+
+fn default_linked_capsule_enabled() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct LinkedCapsuleConfig {
+    #[serde(default = "default_linked_capsule_enabled")]
+    pub enabled: bool,
+    #[serde(default)]
+    pub side: LinkedCapsuleSide,
+    #[serde(default)]
+    pub offset: [f32; 2],
+}
+
+impl Default for LinkedCapsuleConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            side: LinkedCapsuleSide::Bottom,
+            offset: [0.0, 0.0],
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PlayerHost {
+    LinkedCapsule,
+    DetachedWidget,
+    InsideMain,
+}
+
+pub fn resolve_player_host(
+    player_panel: &PanelLayoutConfig,
+    linked_capsule: &LinkedCapsuleConfig,
+    safe_mode: bool,
+    embed_viewports: bool,
+) -> PlayerHost {
+    if !player_panel.visible {
+        return PlayerHost::InsideMain;
+    }
+    if player_panel.detached {
+        return PlayerHost::DetachedWidget;
+    }
+    if linked_capsule.enabled && !safe_mode && !embed_viewports {
+        return PlayerHost::LinkedCapsule;
+    }
+    PlayerHost::InsideMain
+}
+
+/// Maps a physical screen cursor position to the nearest side of `parent_rect` (`[x, y, w, h]`).
+pub fn detect_linked_capsule_side(
+    cursor_phys: [f32; 2],
+    parent_rect_phys: [i32; 4],
+) -> LinkedCapsuleSide {
+    let [px, py, pw, ph] = parent_rect_phys;
+    let half_w = (pw as f32 * 0.5).max(1.0);
+    let half_h = (ph as f32 * 0.5).max(1.0);
+    let dx = (cursor_phys[0] - (px as f32 + half_w)) / half_w;
+    let dy = (cursor_phys[1] - (py as f32 + half_h)) / half_h;
+    if dx.abs() > dy.abs() {
+        if dx < 0.0 {
+            LinkedCapsuleSide::Left
+        } else {
+            LinkedCapsuleSide::Right
+        }
+    } else if dy < 0.0 {
+        LinkedCapsuleSide::Top
+    } else {
+        LinkedCapsuleSide::Bottom
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct GlassLayoutState {
     #[serde(default)]
@@ -117,6 +226,8 @@ pub struct GlassLayoutState {
     pub edit_mode: bool,
     #[serde(default)]
     pub panels: HashMap<PanelKind, PanelLayoutConfig>,
+    #[serde(default)]
+    pub linked_capsule: LinkedCapsuleConfig,
     #[serde(default)]
     pub active_profile: String,
     #[serde(default)]
@@ -190,6 +301,7 @@ impl Default for GlassLayoutState {
             background_mode: GlassBackgroundMode::TransparentDesktop,
             edit_mode: false,
             panels,
+            linked_capsule: LinkedCapsuleConfig::default(),
             active_profile: "Default Islands".to_string(),
             profiles: Vec::new(),
         }
@@ -198,6 +310,34 @@ impl Default for GlassLayoutState {
 
 impl GlassLayoutState {
     pub fn ensure_all_panels(&mut self) {
+        self.ensure_all_panels_inner();
+    }
+
+    /// Keeps `background_mode` aligned when switching DWM backdrop styles or applying presets
+    /// so `Solid` / `Mica` / `Acrylic` / `Transparent` never leave an older mode stuck.
+    pub fn sync_background_mode_for_backdrop(&mut self, backdrop: crate::theme::DwmBackdrop) {
+        self.background_mode = match backdrop {
+            crate::theme::DwmBackdrop::Acrylic => GlassBackgroundMode::AcrylicGlass,
+            crate::theme::DwmBackdrop::Transparent => GlassBackgroundMode::TransparentDesktop,
+            crate::theme::DwmBackdrop::Solid | crate::theme::DwmBackdrop::Mica => {
+                GlassBackgroundMode::Wallpaper
+            }
+        };
+    }
+
+    /// Guaranteed 1-click escape from any custom image, GIF/video, ambient shader, or Mica/Acrylic
+    /// backdrop back to a clean solid Glass Studio background.
+    pub fn reset_to_clean_background(
+        &mut self,
+        studio: &mut crate::theme::CustomStudioConfig,
+    ) {
+        studio.custom_wallpaper = None;
+        studio.widgets.show_ambient_glow = false;
+        studio.dwm_backdrop = crate::theme::DwmBackdrop::Solid;
+        self.background_mode = GlassBackgroundMode::Wallpaper;
+    }
+
+    fn ensure_all_panels_inner(&mut self) {
         self.panels.remove(&PanelKind::Lyrics);
         let def = Self::default();
         for kind in PanelKind::all() {
@@ -729,5 +869,90 @@ mod tests {
             false,
         );
         assert!((st.panel(PanelKind::Player).size[0] - (before_w + 50.0)).abs() < 0.5);
+    }
+
+    #[test]
+    fn legacy_layout_without_linked_capsule_defaults_to_enabled_bottom() {
+        let legacy = r#"{
+            "background_mode": "AcrylicGlass",
+            "edit_mode": false,
+            "panels": {}
+        }"#;
+        let parsed = GlassLayoutState::import_json(legacy).expect("legacy json must deserialize");
+        assert!(parsed.linked_capsule.enabled);
+        assert_eq!(parsed.linked_capsule.side, LinkedCapsuleSide::Bottom);
+        assert_eq!(parsed.linked_capsule.offset, [0.0, 0.0]);
+    }
+
+    #[test]
+    fn resolve_player_host_enforces_mutual_exclusion_and_safe_mode() {
+        let mut panel = GlassLayoutState::default().panel(PanelKind::Player);
+        let mut linked = LinkedCapsuleConfig::default();
+
+        // Default: linked capsule wins
+        assert_eq!(
+            resolve_player_host(&panel, &linked, false, false),
+            PlayerHost::LinkedCapsule
+        );
+        // Safe mode or embedded viewports force inside main window
+        assert_eq!(
+            resolve_player_host(&panel, &linked, true, false),
+            PlayerHost::InsideMain
+        );
+        assert_eq!(
+            resolve_player_host(&panel, &linked, false, true),
+            PlayerHost::InsideMain
+        );
+        // Free detached widget takes precedence over linked capsule
+        panel.detached = true;
+        assert_eq!(
+            resolve_player_host(&panel, &linked, false, false),
+            PlayerHost::DetachedWidget
+        );
+        // When both disabled, falls back inside main window
+        panel.detached = false;
+        linked.enabled = false;
+        assert_eq!(
+            resolve_player_host(&panel, &linked, false, false),
+            PlayerHost::InsideMain
+        );
+    }
+
+    #[test]
+    fn detect_linked_capsule_side_handles_all_four_edges_outside_and_inside() {
+        let parent = [300, 150, 1000, 700]; // x=300..1300, y=150..850
+        assert_eq!(
+            detect_linked_capsule_side([800.0, 900.0], parent),
+            LinkedCapsuleSide::Bottom
+        );
+        assert_eq!(
+            detect_linked_capsule_side([800.0, 90.0], parent),
+            LinkedCapsuleSide::Top
+        );
+        assert_eq!(
+            detect_linked_capsule_side([220.0, 500.0], parent),
+            LinkedCapsuleSide::Left
+        );
+        assert_eq!(
+            detect_linked_capsule_side([1380.0, 500.0], parent),
+            LinkedCapsuleSide::Right
+        );
+        // Inside near edges also picks nearest edge cleanly
+        assert_eq!(
+            detect_linked_capsule_side([320.0, 500.0], parent),
+            LinkedCapsuleSide::Left
+        );
+        assert_eq!(
+            detect_linked_capsule_side([1280.0, 500.0], parent),
+            LinkedCapsuleSide::Right
+        );
+        assert_eq!(
+            detect_linked_capsule_side([800.0, 170.0], parent),
+            LinkedCapsuleSide::Top
+        );
+        assert_eq!(
+            detect_linked_capsule_side([800.0, 830.0], parent),
+            LinkedCapsuleSide::Bottom
+        );
     }
 }

@@ -1,0 +1,13 @@
+[Desktop Entry]
+Type=Application
+Name=Rustsound
+GenericName=SoundCloud Music Player
+Comment=Native SoundCloud Desktop Client
+Exec=rustsound %U
+Icon=rustsound
+Terminal=false
+Categories=AudioVideo;Audio;Player;Music;
+Keywords=soundcloud;music;audio;player;streaming;
+MimeType=x-scheme-handler/soundcloud;
+StartupWMClass=rustsound
+StartupNotify=true

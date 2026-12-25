@@ -3,7 +3,6 @@ use crate::i18n::{is_russian, loc, tr};
 use crate::icons::{Icon, draw_smooth_radial_glow};
 use crate::images::ImageStore;
 use crate::kit::{contrast_fg, icon_btn, pill_btn};
-use crate::state::WhisperUiProgress;
 use crate::theme::SC_ORANGE;
 use crate::widgets::{draw_artwork, format_time_secs};
 use egui::{
@@ -24,18 +23,9 @@ pub enum LyricsUiAction {
     ForceRefresh,
     SelectAlternative(usize),
     SetOffset(f64),
-    GenerateLocalWhisper,
-    CancelLocalWhisper,
+    Edit,
 }
 
-#[derive(Debug, Clone, Default)]
-pub struct WhisperPanelState {
-    pub running: bool,
-    pub progress: Option<WhisperUiProgress>,
-    pub error: Option<String>,
-}
-
-/// Renders smooth Apple Music Sing 60 FPS word-by-word Karaoke + Section Badges + Whisper Progress/Cancel.
 #[allow(clippy::too_many_arguments)]
 pub fn render_lyrics_panel(
     ui: &mut Ui,
@@ -45,7 +35,6 @@ pub fn render_lyrics_panel(
     loading: bool,
     accent: Color32,
     compact: bool,
-    whisper: &WhisperPanelState,
     show_versions: &mut bool,
 ) -> LyricsUiAction {
     let mut action = LyricsUiAction::None;
@@ -67,11 +56,11 @@ pub fn render_lyrics_panel(
     }) == Some(crate::state::PerformanceProfile::UltraLite);
     if snap.state.is_active() {
         let delay = if !is_focused {
-            180
+            220
         } else if ultra_lite {
-            50
+            66
         } else {
-            16
+            33
         };
         ui.ctx()
             .request_repaint_after(std::time::Duration::from_millis(delay));
@@ -79,6 +68,9 @@ pub fn render_lyrics_panel(
 
     if !compact {
         ui.horizontal(|ui| {
+            if ui.button(loc("Edit timing", "Таймкоды")).clicked() {
+                action = LyricsUiAction::Edit;
+            }
             ui.label(txt_bold(loc("Lyrics", "Текст песни"), 22.0, Color32::WHITE));
             ui.add_space(10.0);
             ui.add(
@@ -91,7 +83,6 @@ pub fn render_lyrics_panel(
             );
         });
 
-        // Clean Track Identifier + Version Switcher (zero AI/Whisper labels anywhere!)
         ui.add_space(8.0);
         Frame::new()
             .fill(Color32::from_rgba_unmultiplied(255, 255, 255, 10))
@@ -290,8 +281,7 @@ pub fn render_lyrics_panel(
                 ));
             });
         });
-        let whisper_action = draw_whisper_controls(ui, glow_col, whisper);
-        return if matches!(whisper_action, LyricsUiAction::None) { action } else { whisper_action };
+        return action;
     }
 
     let Some(tl) = lyrics else {
@@ -303,10 +293,6 @@ pub fn render_lyrics_panel(
                 Color32::from_rgb(155, 160, 175),
             ));
             ui.add_space(12.0);
-            match draw_whisper_controls(ui, glow_col, whisper) {
-                LyricsUiAction::None => {}
-                other => action = other,
-            }
         });
         return action;
     };
@@ -320,10 +306,6 @@ pub fn render_lyrics_panel(
     }
 
     if !tl.synced.is_empty() {
-        let whisper_action = draw_whisper_controls(ui, glow_col, whisper);
-        if !matches!(whisper_action, LyricsUiAction::None) {
-            action = whisper_action;
-        }
         let cursor = tl.playback_cursor(snap.position_secs, snap.duration_secs);
         let active_line_idx = match cursor {
             Some(LyricCursor::ActiveLine { idx, .. }) => Some(idx),
@@ -506,7 +488,6 @@ pub fn render_lyrics_panel(
                 ui.add_space(44.0);
             });
     } else if let Some(ref plain) = tl.plain {
-        // Unsynced plain text: keep lyrics visible even while Whisper runs in background!
         ScrollArea::vertical()
             .id_salt(("lyrics_plain_scroll", track.id, compact))
             .auto_shrink([false, false])
@@ -521,21 +502,15 @@ pub fn render_lyrics_panel(
                     .inner_margin(Margin::symmetric(12, 8))
                     .show(ui, |ui| {
                         ui.set_width((ui.available_width() - 8.0).max(160.0));
-                        if !whisper.running {
-                            ui.label(txt_med(
-                                loc(
-                                    "Unsynced lyrics (no timed LRC found for this track)",
-                                    "Текст без таймкодов (синхронный LRC для этого трека не найден)",
-                                ),
-                                11.5,
-                                Color32::from_rgb(160, 166, 180),
-                            ));
-                            ui.add_space(6.0);
-                        }
-                        match draw_whisper_controls(ui, glow_col, whisper) {
-                            LyricsUiAction::None => {}
-                            other => action = other,
-                        }
+                        ui.label(txt_med(
+                            loc(
+                                "Unsynced lyrics (no timed LRC found for this track)",
+                                "Текст без таймкодов (синхронный LRC для этого трека не найден)",
+                            ),
+                            11.5,
+                            Color32::from_rgb(160, 166, 180),
+                        ));
+                        ui.add_space(6.0);
                     });
                 ui.add_space(12.0);
                 for normalized_line in normalize_plain_lyrics_lines(plain) {
@@ -570,10 +545,6 @@ pub fn render_lyrics_panel(
                 Color32::from_rgb(160, 166, 180),
             ));
             ui.add_space(12.0);
-            match draw_whisper_controls(ui, glow_col, whisper) {
-                LyricsUiAction::None => {}
-                other => action = other,
-            }
         });
     }
     action
@@ -661,120 +632,6 @@ fn draw_section_header_badge(
         }
     });
     ui.add_space(4.0);
-}
-
-fn draw_whisper_controls(
-    ui: &mut Ui,
-    accent: Color32,
-    whisper: &WhisperPanelState,
-) -> LyricsUiAction {
-    if whisper.running {
-        let mut act = LyricsUiAction::None;
-        let label = whisper
-            .progress
-            .as_ref()
-            .map(|p| p.label.as_str())
-            .unwrap_or_else(|| {
-                loc(
-                    "Generating local timestamps (Whisper)...",
-                    "Генерация таймкодов локально (Whisper)...",
-                )
-            });
-        ui.vertical(|ui| {
-            ui.horizontal(|ui| {
-                ui.spinner();
-                ui.add_space(4.0);
-                ui.label(txt_med(label, 12.0, Color32::WHITE));
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if pill_btn(
-                        ui,
-                        "lyr_whisper_cancel",
-                        loc("Cancel", "Отмена"),
-                        None,
-                        Vec2::new(76.0, 24.0),
-                        Color32::from_rgba_unmultiplied(255, 255, 255, 16),
-                        Color32::from_rgba_unmultiplied(255, 255, 255, 34),
-                        Color32::WHITE,
-                        None,
-                        6.0,
-                    )
-                    .clicked()
-                    {
-                        act = LyricsUiAction::CancelLocalWhisper;
-                    }
-                });
-            });
-            ui.add_space(6.0);
-            let bar_w = (ui.available_width() - 4.0).max(120.0);
-            let (bar_r, _) = ui.allocate_exact_size(Vec2::new(bar_w, 4.0), Sense::hover());
-            ui.painter().rect_filled(
-                bar_r,
-                CornerRadius::same(2),
-                Color32::from_rgba_unmultiplied(255, 255, 255, 22),
-            );
-            if let Some(frac) = whisper.progress.as_ref().and_then(|p| p.fraction) {
-                let fill_w = (bar_r.width() * frac.clamp(0.02, 1.0)).max(6.0);
-                ui.painter().rect_filled(
-                    Rect::from_min_size(bar_r.min, Vec2::new(fill_w, bar_r.height())),
-                    CornerRadius::same(2),
-                    accent,
-                );
-            } else {
-                let t = ui.input(|i| i.time) as f32;
-                let seg_w = bar_r.width() * 0.28;
-                let phase = (t * 0.85).fract();
-                let x0 = bar_r.left() + (bar_r.width() - seg_w) * phase;
-                ui.painter().rect_filled(
-                    Rect::from_min_size(Pos2::new(x0, bar_r.top()), Vec2::new(seg_w, bar_r.height())),
-                    CornerRadius::same(2),
-                    accent,
-                );
-                let profile = ui.ctx().data(|data| {
-                    data.get_temp::<crate::state::PerformanceProfile>(Id::unique("performance_profile"))
-                });
-                let delay = if profile == Some(crate::state::PerformanceProfile::UltraLite) { 100 } else { 24 };
-                ui.ctx().request_repaint_after(std::time::Duration::from_millis(delay));
-            }
-        });
-        return act;
-    }
-
-    let mut act = LyricsUiAction::None;
-    let bg = if accent == Color32::WHITE {
-        SC_ORANGE
-    } else {
-        accent
-    };
-    let Some(error) = &whisper.error else {
-        return act;
-    };
-    ui.label(txt_reg(
-        format!("Whisper: {error}"),
-        11.5,
-        Color32::from_rgb(255, 151, 147),
-    ));
-    ui.add_space(6.0);
-    if pill_btn(
-        ui,
-        "lyr_whisper_gen",
-        loc("Retry synchronization", "Повторить синхронизацию"),
-        Some(Icon::Sparkles),
-        Vec2::new(305.0, 32.0),
-        bg,
-        bg,
-        contrast_fg(bg),
-        None,
-        9.0,
-    )
-    .on_hover_text(loc(
-        "Runs local whisper.cpp transcription/alignment and caches the timed LRC in SQLite.",
-        "Локально запускает whisper.cpp для расстановки таймкодов по вокалу и сохраняет результат в локальный кэш БД.",
-    ))
-    .clicked()
-    {
-        act = LyricsUiAction::GenerateLocalWhisper;
-    }
-    act
 }
 
 /// Animated Apple-Music-Sing style `♪  • • •  Проигрыш` indicator during pure instrumental sections.
@@ -965,7 +822,6 @@ pub fn render_zen_fullscreen(
     accent: Color32,
     game_mode: bool,
     zen_open: &mut bool,
-    whisper: &WhisperPanelState,
     show_versions: &mut bool,
 ) -> LyricsUiAction {
     let mut lyr_action = LyricsUiAction::None;
@@ -1190,7 +1046,6 @@ pub fn render_zen_fullscreen(
                             lyrics_loading,
                             accent,
                             false,
-                            whisper,
                             show_versions,
                         );
                     },

@@ -140,6 +140,8 @@ pub fn render_studio_drawer(
                     .clicked()
                     {
                         theme.studio = CustomStudioConfig::preset_obsidian_arc();
+                        glass_layout.reset_to_clean_background(&mut theme.studio);
+                        *layout_dirty = true;
                         st.fonts_dirty = true;
                         changed = true;
                     }
@@ -171,6 +173,8 @@ pub fn render_studio_drawer(
                 .show(ui, |ui| match st.tab {
                     StudioTab::GlassColors => {
                         let previous_wallpaper = theme.studio.custom_wallpaper.clone();
+                        let previous_backdrop = theme.studio.dwm_backdrop;
+                        let mut clean_reset = false;
                         changed |= draw_glass_tab(
                             ui,
                             &mut theme.studio,
@@ -181,9 +185,18 @@ pub fn render_studio_drawer(
                             text_s,
                             seg_bg,
                             seg_active,
+                            &mut clean_reset,
                         );
-                        if theme.studio.custom_wallpaper.is_some() && theme.studio.custom_wallpaper != previous_wallpaper {
+                        if clean_reset {
+                            glass_layout.reset_to_clean_background(&mut theme.studio);
+                            *layout_dirty = true;
+                        } else if theme.studio.custom_wallpaper.is_some()
+                            && theme.studio.custom_wallpaper != previous_wallpaper
+                        {
                             glass_layout.background_mode = GlassBackgroundMode::Wallpaper;
+                            *layout_dirty = true;
+                        } else if theme.studio.dwm_backdrop != previous_backdrop {
+                            glass_layout.sync_background_mode_for_backdrop(theme.studio.dwm_backdrop);
                             *layout_dirty = true;
                         }
                     }
@@ -215,7 +228,17 @@ pub fn render_studio_drawer(
                     }
                     StudioTab::Presets => {
                         changed |= draw_presets_tab(
-                            ui, theme, st, hub, accent, text_p, text_s, seg_bg, seg_active,
+                            ui,
+                            theme,
+                            st,
+                            glass_layout,
+                            layout_dirty,
+                            hub,
+                            accent,
+                            text_p,
+                            text_s,
+                            seg_bg,
+                            seg_active,
                         );
                     }
                 });
@@ -235,6 +258,7 @@ fn draw_glass_tab(
     text_s: Color32,
     seg_bg: Color32,
     seg_active: Color32,
+    clean_reset: &mut bool,
 ) -> bool {
     let mut changed = false;
 
@@ -263,12 +287,33 @@ fn draw_glass_tab(
     ui.add_space(4.0);
     changed |= color_swatch_row(ui, "Карточки", &mut s.card_tint, SURFACE_SWATCHES, text_p);
     ui.add_space(6.0);
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     {
         let target = ui.scope_id().with("screen_pixel");
+        #[cfg(target_os = "linux")]
+        {
+            if let Some((index, rgb)) = poll_wayland_pick_result() {
+                if let Some(rgb) = rgb {
+                    if index == 0 {
+                        s.accent_color = rgb;
+                        s.dynamic_album_accent = false;
+                    } else {
+                        s.bg_tint[..3].copy_from_slice(&rgb[..3]);
+                    }
+                    changed = true;
+                }
+            } else if wayland_pick_pending() {
+                ui.ctx().request_repaint_after(std::time::Duration::from_millis(80));
+            }
+        }
         ui.horizontal_wrapped(|ui| {
             for (index, label) in ["Пипетка акцента", "Пипетка фона"].iter().enumerate() {
                 if ui.button(*label).clicked() {
+                    #[cfg(target_os = "linux")]
+                    if std::env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty()) {
+                        start_wayland_pick_color(index, ui.ctx().clone());
+                        continue;
+                    }
                     ui.data_mut(|d| d.insert_temp(target, index));
                 }
             }
@@ -312,7 +357,15 @@ fn draw_glass_tab(
     });
 
     ui.add_space(14.0);
-    ui.label(txt_semi("Шейдер DirectX 12 и анимации", 12.5, text_s));
+    ui.label(txt_semi(
+        if cfg!(target_os = "windows") {
+            "Шейдер DirectX 12 и анимации"
+        } else {
+            "GPU-шейдер и анимации"
+        },
+        12.5,
+        text_s,
+    ));
     ui.add_space(8.0);
 
     changed |= slider_row(
@@ -412,7 +465,15 @@ fn draw_glass_tab(
     );
 
     ui.add_space(14.0);
-    ui.label(txt_semi("Подложка окна Windows DWM", 12.5, text_s));
+    ui.label(txt_semi(
+        if cfg!(target_os = "windows") {
+            "Подложка окна Windows DWM"
+        } else {
+            "Подложка окна (прозрачность)"
+        },
+        12.5,
+        text_s,
+    ));
     ui.add_space(6.0);
     changed |= segmented_bar(
         ui,
@@ -433,13 +494,13 @@ fn draw_glass_tab(
     ui.add_space(14.0);
     ui.label(txt_semi("Фон (фото, GIF, видео)", 12.5, text_s));
     ui.add_space(6.0);
-    ui.horizontal(|ui| {
+    ui.horizontal_wrapped(|ui| {
         if pill_btn(
             ui,
             "st_pick_wp",
             "Выбрать фон...",
             Some(Icon::Folder),
-            Vec2::new(150.0, 32.0),
+            Vec2::new(146.0, 32.0),
             seg_bg,
             seg_active,
             text_p,
@@ -469,23 +530,23 @@ fn draw_glass_tab(
             });
             changed = true;
         }
-        if s.custom_wallpaper.is_some()
-            && pill_btn(
-                ui,
-                "st_clr_wp",
-                "Обложка трека",
-                None,
-                Vec2::new(115.0, 32.0),
-                Color32::TRANSPARENT,
-                seg_bg,
-                text_s,
-                Some(Color32::from_rgba_unmultiplied(255, 255, 255, 22)),
-                8.0,
-            )
-            .clicked()
+        if pill_btn(
+            ui,
+            "st_clr_wp",
+            "Без обоев / Чистый фон",
+            Some(Icon::Close),
+            Vec2::new(178.0, 32.0),
+            Color32::TRANSPARENT,
+            seg_bg,
+            text_p,
+            Some(Color32::from_rgba_unmultiplied(255, 255, 255, 28)),
+            8.0,
+        )
+        .clicked()
         {
-            s.custom_wallpaper = None;
+            *clean_reset = true;
             changed = true;
+            hub.push_toast("Установлен чистый фон без обоев");
         }
     });
     if let Some(ref wp) = s.custom_wallpaper
@@ -516,6 +577,11 @@ fn draw_glass_tab(
             egui::ComboBox::from_id_salt("st_wallpapers")
                 .selected_text(title.as_ref())
                 .show_ui(ui, |ui| {
+                    ui.selectable_value(
+                        &mut s.custom_wallpaper,
+                        None,
+                        "Без обоев / Чистый фон",
+                    );
                     for wallpaper in wallpapers {
                         let Some(name) = wallpaper.file_stem() else {
                             continue;
@@ -527,7 +593,12 @@ fn draw_glass_tab(
                         );
                     }
                 });
-            changed |= current != s.custom_wallpaper;
+            if current != s.custom_wallpaper {
+                if s.custom_wallpaper.is_none() {
+                    *clean_reset = true;
+                }
+                changed = true;
+            }
             if icon_btn(
                 ui,
                 "st_wp_refresh",
@@ -919,7 +990,11 @@ fn draw_layout_tab(
     changed |= toggle_row(
         ui,
         "w_glow",
-        "DX12 размытие обложки",
+        if cfg!(target_os = "windows") {
+            "DX12 размытие обложки"
+        } else {
+            "GPU-размытие обложки"
+        },
         &mut s.widgets.show_ambient_glow,
         accent,
         text_p,
@@ -1009,6 +1084,8 @@ fn draw_presets_tab(
     ui: &mut Ui,
     theme: &mut UiThemeState,
     st: &mut StudioDrawerState,
+    glass_layout: &mut GlassLayoutState,
+    layout_dirty: &mut bool,
     hub: &mut DataHub,
     accent: Color32,
     text_p: Color32,
@@ -1094,6 +1171,8 @@ fn draw_presets_tab(
 
     if let Some(p) = apply {
         theme.studio = p;
+        glass_layout.sync_background_mode_for_backdrop(theme.studio.dwm_backdrop);
+        *layout_dirty = true;
         st.fonts_dirty = true;
         changed = true;
     }
@@ -1300,4 +1379,136 @@ fn screen_pixel() -> Option<[u8;4]> {
         ReleaseDC(desktop,dc);
         (color != u32::MAX).then_some([color as u8,(color>>8) as u8,(color>>16) as u8,255])
     }
+}
+
+#[cfg(target_os = "linux")]
+fn screen_pixel() -> Option<[u8; 4]> {
+    crate::platform::screen_pixel_x11()
+}
+
+/// Invokes `org.freedesktop.portal.Screenshot.PickColor` asynchronously on Wayland sessions
+/// so the egui UI thread never stalls waiting for the user or portal dialog.
+#[cfg(target_os = "linux")]
+static WAYLAND_PICK_STATE: parking_lot::Mutex<WaylandPickState> =
+    parking_lot::Mutex::new(WaylandPickState {
+        in_flight: false,
+        result: None,
+    });
+
+#[cfg(target_os = "linux")]
+struct WaylandPickState {
+    in_flight: bool,
+    result: Option<(usize, Option<[u8; 4]>)>,
+}
+
+#[cfg(target_os = "linux")]
+fn wayland_pick_pending() -> bool {
+    WAYLAND_PICK_STATE.lock().in_flight
+}
+
+#[cfg(target_os = "linux")]
+fn poll_wayland_pick_result() -> Option<(usize, Option<[u8; 4]>)> {
+    WAYLAND_PICK_STATE.lock().result.take()
+}
+
+#[cfg(target_os = "linux")]
+fn start_wayland_pick_color(target_index: usize, ctx: egui::Context) {
+    {
+        let mut st = WAYLAND_PICK_STATE.lock();
+        if st.in_flight {
+            return;
+        }
+        st.in_flight = true;
+        st.result = None;
+    }
+    let _ = std::thread::Builder::new()
+        .name("rc-wayland-pick".into())
+        .spawn(move || {
+            let color = wayland_pick_color();
+            {
+                let mut st = WAYLAND_PICK_STATE.lock();
+                st.in_flight = false;
+                st.result = Some((target_index, color));
+            }
+            ctx.request_repaint();
+        });
+}
+
+#[cfg(target_os = "linux")]
+fn wayland_pick_color() -> Option<[u8; 4]> {
+    use futures_util::StreamExt;
+    use std::collections::HashMap;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::Duration;
+    use zbus::zvariant::{OwnedObjectPath, OwnedValue, Value};
+
+    static PICK_SEQ: AtomicU64 = AtomicU64::new(1);
+    let seq = PICK_SEQ.fetch_add(1, Ordering::Relaxed);
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .ok()?;
+    rt.block_on(async {
+        tokio::time::timeout(Duration::from_secs(30), async {
+            let conn = zbus::Connection::session().await.ok()?;
+            let token = format!("rustsound_pick_{}_{seq}", std::process::id());
+            let unique = conn.unique_name()?.to_string();
+            let sender = unique.trim_start_matches(':').replace('.', "_");
+            let req_path = format!("/org/freedesktop/portal/desktop/request/{sender}/{token}");
+
+            let rule = zbus::MatchRule::builder()
+                .msg_type(zbus::message::Type::Signal)
+                .interface("org.freedesktop.portal.Request")
+                .ok()?
+                .member("Response")
+                .ok()?
+                .path(req_path.as_str())
+                .ok()?
+                .build();
+            let mut stream = zbus::MessageStream::for_match_rule(rule, &conn, Some(4))
+                .await
+                .ok()?;
+
+            let mut opts: HashMap<&str, Value<'_>> = HashMap::new();
+            opts.insert("handle_token", Value::from(token.as_str()));
+            let reply = conn
+                .call_method(
+                    Some("org.freedesktop.portal.Desktop"),
+                    "/org/freedesktop/portal/desktop",
+                    Some("org.freedesktop.portal.Screenshot"),
+                    "PickColor",
+                    &("", opts),
+                )
+                .await
+                .ok()?;
+            let _handle: OwnedObjectPath = reply.body().deserialize().ok()?;
+
+            if let Some(Ok(msg)) = stream.next().await {
+                let (code, results): (u32, HashMap<String, OwnedValue>) =
+                    msg.body().deserialize().ok()?;
+                if code == 0
+                    && let Some(val) = results.get("color")
+                    && let Ok(s) = <&zbus::zvariant::Structure<'_>>::try_from(val)
+                    && let [rf, gf, bf] = s.fields()
+                    && let (Ok(r), Ok(g), Ok(b)) = (
+                        f64::try_from(rf),
+                        f64::try_from(gf),
+                        f64::try_from(bf),
+                    )
+                {
+                    return Some([
+                        (r.clamp(0.0, 1.0) * 255.0).round() as u8,
+                        (g.clamp(0.0, 1.0) * 255.0).round() as u8,
+                        (b.clamp(0.0, 1.0) * 255.0).round() as u8,
+                        255,
+                    ]);
+                }
+            }
+            None
+        })
+        .await
+        .ok()
+        .flatten()
+    })
 }

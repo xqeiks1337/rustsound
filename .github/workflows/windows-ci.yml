@@ -32,24 +32,6 @@ jobs:
       - name: Build egui release binary
         run: cargo build --release -p rc-app --locked
 
-  gpui-build-test:
-    runs-on: windows-2022
-    timeout-minutes: 60
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          persist-credentials: false
-      - name: Rust stable
-        run: |
-          rustup default stable-x86_64-pc-windows-msvc
-          rustup component add clippy
-      - name: Check & strict Clippy (gpui-ui)
-        run: |
-          cargo check -p rc-app --no-default-features --features gpui-ui --all-targets --locked
-          cargo clippy -p rc-app -p rc-gpui --no-default-features --features gpui-ui --all-targets --locked -- -D warnings
-      - name: Build GPUI release binary
-        run: cargo build --release -p rc-app --no-default-features --features gpui-ui --locked
-
   installer-check:
     runs-on: windows-2022
     timeout-minutes: 30

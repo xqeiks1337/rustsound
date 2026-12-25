@@ -53,28 +53,67 @@ const CHALLENGE_ERR_SENTINEL: &str = "__security_challenge__";
 
 #[derive(Clone)]
 pub enum ChallengeAction {
-    Like { account_id: u64, track: Box<Track>, desired: bool },
-    Follow { account_id: u64, user_id: u64, username: String, desired: bool },
-    Repost { account_id: u64, track: Box<Track>, desired: bool },
-    Comment { account_id: u64, track_id: u64, body: String, timestamp_ms: u64 },
-    Playlist { account_id: u64, title: String, tracks: Vec<u64>, public: bool },
-    EditPlaylist { account_id: u64, playlist_id: u64, track_id: u64, add: bool },
-    DeletePlaylist { account_id: u64, playlist_id: u64 },
+    Like {
+        account_id: u64,
+        track: Box<Track>,
+        desired: bool,
+        is_datadome: bool,
+        reason: String,
+    },
+    Follow {
+        account_id: u64,
+        user_id: u64,
+        username: String,
+        desired: bool,
+    },
+    Repost {
+        account_id: u64,
+        track: Box<Track>,
+        desired: bool,
+    },
+    Comment {
+        account_id: u64,
+        track_id: u64,
+        body: String,
+        timestamp_ms: u64,
+    },
+    Playlist {
+        account_id: u64,
+        title: String,
+        tracks: Vec<u64>,
+        public: bool,
+    },
+    EditPlaylist {
+        account_id: u64,
+        playlist_id: u64,
+        track_id: u64,
+        add: bool,
+    },
+    DeletePlaylist {
+        account_id: u64,
+        playlist_id: u64,
+    },
 }
 
 pub enum AsyncMessage {
     SecurityChallenge(ChallengeAction),
-    BrowserLoginStage(u64, rc_core::auth::BrowserLoginStage),
+    LikeChecked(u64, Box<Track>, bool, Result<bool, String>),
+    BrowserLoginStage(u64, rc_core::LoginStage),
     SessionVerified(u64, Result<UserProfile, rc_core::SessionVerifyError>),
     LoginResult(u64, u64, Result<UserProfile, String>),
     BrowserPickupResult(u64, u64, bool, Result<(UserProfile, String), String>),
-    RepostArchive(u64,Result<(Vec<Track>,Vec<Playlist>),String>),
+    RepostArchive(u64, Result<(Vec<Track>, Vec<Playlist>), String>),
     BrowserLaunchFailed,
-    ChallengeBrowserFailed,
+    ChallengeWindowClosed(
+        u64,
+        ChallengeAction,
+        Result<rc_core::ChallengeOutcome, String>,
+    ),
     HomePlaylistLoaded(String, u64, Option<Playlist>),
     HomeLoaded(Result<Vec<HomeShelf>, String>),
     StreamLoaded(bool, Result<Paged<FeedItem>, String>),
     LikesLoaded(bool, Result<Paged<Track>, String>),
+    LikeIdsHydrated(u64, HashSet<u64>, bool),
     PlaylistsLoaded(u64, Result<Vec<Playlist>, String>),
     HistoryLoaded(Result<Vec<Track>, String>),
     SearchLoaded(String, Result<SearchResults, String>),
@@ -106,7 +145,6 @@ pub enum AsyncMessage {
     ImportCandidates(usize, Result<Vec<Track>, String>),
     BridgeStarted(Result<(u16, LocalBridgeHandle), String>),
     LyricsLoaded(u64, u64, rc_core::TrackLyrics),
-    WhisperDone(u64, u64, Result<rc_core::TrackLyrics, String>),
     NetConfigSaved {
         cfg: rc_net::NetConfig,
         result: Result<(), String>,
@@ -118,10 +156,23 @@ pub enum AsyncMessage {
     Toast(String),
 }
 
+enum UpdateLaunchOutcome {
+    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+    SetupLaunched,
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    SelfUpdatedRestarting,
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    ExternalPackageManager {
+        manager: &'static str,
+        command: String,
+        release_url: String,
+    },
+}
+
 enum UpdateEvent {
     Checked(Result<Option<rc_core::UpdateManifest>, String>),
     Progress(u64, u64),
-    Launched(Result<(), String>),
+    Launched(Result<UpdateLaunchOutcome, String>),
 }
 
 pub struct ToastItem {
@@ -191,6 +242,8 @@ pub struct DataHub {
     global_inbox_pending: Arc<std::sync::atomic::AtomicUsize>,
     inbox_epoch: u64,
     repaint_ctx: Arc<RwLock<Option<egui::Context>>>,
+    perf: Option<rc_ui_core::perf::PerfTelemetry>,
+    pub loading_like_ids: bool,
 
     pub auth: AuthPhase,
     pub page: NavPage,
@@ -215,13 +268,17 @@ pub struct DataHub {
     pub net_draft: rc_ui_core::net_draft::NetConfigDraft,
     pub lyrics_revision: u64,
     pub last_route_refresh: Instant,
+    pub last_cookie_refresh: Instant,
     pub pending_session_reverify_at: Option<Instant>,
     pub session_reverify_attempts: u32,
     pub browser_signin_opened: bool,
-    pub browser_login_stage: Option<rc_core::auth::BrowserLoginStage>,
+    pub browser_login_stage: Option<rc_core::LoginStage>,
+    pub available_login_browsers: Vec<rc_core::BrowserChoice>,
+    pub selected_login_browser: Option<String>,
     pub playlist_create_pending: bool,
     pub home_error: Option<String>,
     login_task: Option<tokio::task::AbortHandle>,
+    challenge_task: Option<tokio::task::AbortHandle>,
     login_attempt_id: u64,
     session_unauthorized_attempts: u8,
     pub token_input: String,
@@ -229,8 +286,8 @@ pub struct DataHub {
     pub show_cookie_input: bool,
     pub show_login_net_panel: bool,
     pub show_auth_diagnostics: bool,
-    auto_pickup_attempted: bool,
     pub last_failed_like: Option<(Track, bool)>,
+    pub like_alert_seq: u64,
     pub last_audio_toast_key: Option<(String, Instant)>,
 
     pub home_shelves: Vec<HomeShelf>,
@@ -318,18 +375,11 @@ pub struct DataHub {
     pub comments_pending: HashSet<u64>,
     comments_retry_after: HashMap<u64, Instant>,
 
-    // Synced lyrics & local Whisper ASR timestamp generation
+    // Synced lyrics and manual timing
     pub lyrics_track_id: u64,
     pub current_lyrics: Option<rc_core::TrackLyrics>,
     pub lyrics_loading: bool,
-    pub lyrics_whisper_running: bool,
-    pub lyrics_whisper_progress: Arc<parking_lot::Mutex<Option<WhisperUiProgress>>>,
-    pub lyrics_whisper_error: Option<String>,
     lyrics_fetch_id: u64,
-    lyrics_fetch: tokio::sync::watch::Receiver<Option<rc_core::TrackLyrics>>,
-    lyrics_whisper_job: u64,
-    lyrics_whisper_attempted: bool,
-    lyrics_whisper_cancel: Option<Arc<std::sync::atomic::AtomicBool>>,
 
     pub loading_home: bool,
     pub loading_stream: bool,
@@ -356,6 +406,7 @@ pub struct DataHub {
     pub update_available: Option<rc_core::UpdateManifest>,
     pub update_downloading: bool,
     pub update_progress: (u64, u64),
+    pub pending_update_restart: bool,
     update_inbox: UiChannelTx<UpdateEvent>,
     update_inbox_rx: std::sync::mpsc::Receiver<UpdateEvent>,
     last_update_check: Option<Instant>,
@@ -368,7 +419,8 @@ impl DataHub {
         let followed_ids = api.account_social_ids(SocialKind::Follow);
         let reposted_ids = api.account_social_ids(SocialKind::Repost);
         let offline = api.storage().list_offline_tracks();
-        let offline_queue_arc = Arc::new(offline.iter().map(|e| e.track.clone()).collect::<Vec<_>>());
+        let offline_queue_arc =
+            Arc::new(offline.iter().map(|e| e.track.clone()).collect::<Vec<_>>());
         let (local_playlists, local_playlists_corrupt_error) =
             match api.storage().load_local_playlists_checked() {
                 Ok(list) => (list, None),
@@ -422,6 +474,7 @@ impl DataHub {
             AuthPhase::Required { error: None }
         };
 
+        let selected_login_browser = api.preferred_browser_id();
         let mut hub = Self {
             rt,
             api,
@@ -433,6 +486,8 @@ impl DataHub {
             global_inbox_pending,
             inbox_epoch: 0,
             repaint_ctx,
+            perf: None,
+            loading_like_ids: false,
             auth: initial_auth,
             page: NavPage::Home,
             library_tab: LibraryTab::Likes,
@@ -456,13 +511,17 @@ impl DataHub {
             net_draft,
             lyrics_revision: 0,
             last_route_refresh: Instant::now(),
+            last_cookie_refresh: Instant::now(),
             pending_session_reverify_at: None,
             session_reverify_attempts: 0,
             browser_signin_opened: false,
             browser_login_stage: None,
+            available_login_browsers: rc_core::sc_auth::installed_browser_choices(),
+            selected_login_browser,
             playlist_create_pending: false,
             home_error: None,
             login_task: None,
+            challenge_task: None,
             login_attempt_id: 0,
             session_unauthorized_attempts: 0,
             token_input: String::new(),
@@ -470,8 +529,8 @@ impl DataHub {
             show_cookie_input: false,
             show_login_net_panel: false,
             show_auth_diagnostics: false,
-            auto_pickup_attempted: false,
             last_failed_like: None,
+            like_alert_seq: 0,
             last_audio_toast_key: None,
             home_shelves: Vec::new(),
             home_playlist_requests: HashSet::new(),
@@ -549,14 +608,7 @@ impl DataHub {
             lyrics_track_id: 0,
             current_lyrics: None,
             lyrics_loading: false,
-            lyrics_whisper_running: false,
-            lyrics_whisper_progress: Arc::new(parking_lot::Mutex::new(None)),
-            lyrics_whisper_error: None,
             lyrics_fetch_id: 0,
-            lyrics_fetch: tokio::sync::watch::channel(None).1,
-            lyrics_whisper_job: 0,
-            lyrics_whisper_attempted: false,
-            lyrics_whisper_cancel: None,
             loading_home: false,
             loading_stream: false,
             loading_likes: false,
@@ -581,6 +633,7 @@ impl DataHub {
             update_available: None,
             update_downloading: false,
             update_progress: (0, 0),
+            pending_update_restart: false,
             update_inbox,
             update_inbox_rx,
             last_update_check: None,
@@ -622,12 +675,18 @@ impl DataHub {
         if self.toasts.len() >= 3 {
             self.toasts.remove(0);
         }
-        self.toasts.push(ToastItem { text, created: now, entered: now, volume });
+        self.toasts.push(ToastItem {
+            text,
+            created: now,
+            entered: now,
+            volume,
+        });
     }
 
     /// Returns approximate number of unprocessed async messages waiting in UI queues.
     pub fn pending_inbox_depth(&self) -> usize {
-        self.inbox_pending.load(std::sync::atomic::Ordering::Relaxed)
+        self.inbox_pending
+            .load(std::sync::atomic::Ordering::Relaxed)
             + self
                 .global_inbox_pending
                 .load(std::sync::atomic::Ordering::Relaxed)
@@ -783,698 +842,808 @@ impl DataHub {
 
     fn process_async_message(&mut self, msg: AsyncMessage) {
         match msg {
-                AsyncMessage::SessionVerified(generation, _)
-                    if generation != self.api.session_generation()
-                        || matches!(self.auth, AuthPhase::SigningIn) => {}
-                AsyncMessage::SessionVerified(_, Ok(prof)) => {
-                    self.pending_session_reverify_at = Some(
-                        Instant::now()
-                            + std::time::Duration::from_secs(if self.api.has_refresh_session() {
-                                60
-                            } else {
-                                600
-                            }),
-                    );
-                    self.session_reverify_attempts = 0;
-                    self.session_unauthorized_attempts = 0;
-                    let need_load = self.home_shelves.is_empty();
-                    self.auth = AuthPhase::Authenticated(prof);
-                    self.refresh_account_ids();
-                    if need_load {
-                        self.refresh_initial_library();
-                    }
+            AsyncMessage::SessionVerified(generation, _)
+                if generation != self.api.session_generation()
+                    || matches!(self.auth, AuthPhase::SigningIn) => {}
+            AsyncMessage::SessionVerified(_, Ok(prof)) => {
+                self.pending_session_reverify_at = Some(
+                    Instant::now()
+                        + std::time::Duration::from_secs(600),
+                );
+                self.session_reverify_attempts = 0;
+                self.session_unauthorized_attempts = 0;
+                let need_load = self.home_shelves.is_empty();
+                self.auth = AuthPhase::Authenticated(prof);
+                self.refresh_account_ids();
+                self.load_like_ids();
+                if need_load {
+                    self.refresh_initial_library();
                 }
-                AsyncMessage::SessionVerified(
-                    _,
-                    Err(rc_core::SessionVerifyError::MissingToken),
-                ) => {
+            }
+            AsyncMessage::SessionVerified(_, Err(rc_core::SessionVerifyError::MissingToken)) => {
+                self.pending_session_reverify_at = None;
+                self.session_reverify_attempts = 0;
+                self.auth = AuthPhase::Required { error: None };
+            }
+            AsyncMessage::SessionVerified(_, Err(rc_core::SessionVerifyError::Unauthorized(e))) => {
+                // A single verification round is not enough to discard saved credentials.
+                // Require a second confirmed 401, separated by a retry delay.
+                self.session_unauthorized_attempts =
+                    self.session_unauthorized_attempts.saturating_add(1);
+                if self.session_unauthorized_attempts < 2 && self.api.has_token() {
+                    self.pending_session_reverify_at =
+                        Some(Instant::now() + std::time::Duration::from_secs(15));
+                } else {
+                    // Preserve the saved credential until explicit logout or successful replacement.
                     self.pending_session_reverify_at = None;
-                    self.session_reverify_attempts = 0;
-                    self.auth = AuthPhase::Required { error: None };
-                }
-                AsyncMessage::SessionVerified(
-                    _,
-                    Err(rc_core::SessionVerifyError::Unauthorized(e)),
-                ) => {
-                    // A single verification round is not enough to discard saved credentials.
-                    // Require a second confirmed 401, separated by a retry delay.
-                    self.session_unauthorized_attempts =
-                        self.session_unauthorized_attempts.saturating_add(1);
-                    if self.session_unauthorized_attempts < 2 && self.api.has_token() {
-                        self.pending_session_reverify_at =
-                            Some(Instant::now() + std::time::Duration::from_secs(15));
-                    } else {
-                        // Preserve the saved credential until explicit logout or successful replacement.
-                        self.pending_session_reverify_at = None;
-                        self.auth = AuthPhase::Required {
-                            error: Some(format!(
-                                "SoundCloud отклонил сессию. Подключи её заново ({e})."
-                            )),
-                        };
-                    }
-                }
-                AsyncMessage::SessionVerified(
-                    _,
-                    Err(rc_core::SessionVerifyError::Transient(e)),
-                ) => {
-                    self.session_unauthorized_attempts = 0;
-                    // Сетевой/TLS/серверный сбой — НЕ сбрасываем токен и НЕ выкидываем из аккаунта.
-                    tracing::warn!(
-                        "Session verification deferred due to transient error (keeping session): {e}"
-                    );
-                    if self.api.has_token() {
-                        let delay_secs = match self.session_reverify_attempts {
-                            0 => 5,
-                            1 => 15,
-                            2 => 30,
-                            _ => 60,
-                        };
-                        self.session_reverify_attempts =
-                            self.session_reverify_attempts.saturating_add(1);
-                        self.pending_session_reverify_at =
-                            Some(Instant::now() + std::time::Duration::from_secs(delay_secs));
-                    }
-                }
-                AsyncMessage::ChallengeBrowserFailed => {
-                    self.push_toast("Не удалось открыть браузер. Открой soundcloud.com вручную.");
-                }
-                AsyncMessage::RepostArchive(id,result) => {
-                    self.archive_loading = false;
-                    if self.api.current_profile().is_some_and(|p| p.id == id) {
-                        match result {
-                            Ok((list,sets)) => { self.archive = Some(Arc::new(list)); self.archive_sets = Arc::new(sets); },
-                            Err(msg) => self.push_toast(msg),
-                        }
-                    }
-                }
-                AsyncMessage::BrowserLaunchFailed => {
-                    self.browser_signin_opened = false;
-                    self.browser_login_stage = None;
-                    if matches!(self.auth, AuthPhase::Required { .. }) {
-                        self.auth = AuthPhase::Required {
-                            error: Some(
-                                "Не удалось открыть браузер. Скопируй ссылку на вход.".to_string(),
-                            ),
-                        };
-                    }
-                }
-                AsyncMessage::BrowserLoginStage(attempt, stage) => {
-                    if attempt == self.login_attempt_id && matches!(self.auth, AuthPhase::SigningIn)
-                    {
-                        self.browser_login_stage = Some(stage);
-                    }
-                }
-                AsyncMessage::LoginResult(attempt, generation, _)
-                    if attempt != self.login_attempt_id
-                        || generation != self.api.session_generation()
-                        || !matches!(self.auth, AuthPhase::SigningIn) => {}
-                AsyncMessage::LoginResult(_, _, Ok(prof)) => {
-                    self.login_task = None;
-                    self.browser_login_stage = None;
-                    self.pending_session_reverify_at = Some(
-                        Instant::now()
-                            + std::time::Duration::from_secs(if self.api.has_refresh_session() {
-                                60
-                            } else {
-                                600
-                            }),
-                    );
-                    self.session_reverify_attempts = 0;
-                    self.token_input.clear();
-                    self.browser_signin_opened = false;
-                    self.show_login_net_panel = false;
-                    self.session_unauthorized_attempts = 0;
-                    self.push_toast(format!("Вход выполнен: {}", prof.display_name()));
-                    self.auth = AuthPhase::Authenticated(prof);
-                    self.refresh_account_ids();
-                    if !self.api.net().config().keep_local_bridge_running {
-                        self.bridge_handle = None;
-                    }
-                    self.refresh_initial_library();
-                }
-                AsyncMessage::LoginResult(_, _, Err(e)) => {
-                    self.login_task = None;
-                    self.browser_signin_opened = false;
-                    self.browser_login_stage = None;
-                    self.auth = AuthPhase::Required { error: Some(e) };
-                }
-                AsyncMessage::BrowserPickupResult(attempt, generation, _, _)
-                    if attempt != self.login_attempt_id
-                        || generation != self.api.session_generation()
-                        || !matches!(self.auth, AuthPhase::SigningIn) => {}
-                AsyncMessage::BrowserPickupResult(_, _, _, Ok((prof, browser))) => {
-                    self.login_task = None;
-                    self.browser_login_stage = None;
-                    self.pending_session_reverify_at = Some(
-                        Instant::now()
-                            + std::time::Duration::from_secs(if self.api.has_refresh_session() {
-                                60
-                            } else {
-                                600
-                            }),
-                    );
-                    self.session_reverify_attempts = 0;
-                    self.token_input.clear();
-                    self.auth_email_input.clear();
-                    self.show_cookie_input = false;
-                    self.browser_signin_opened = false;
-                    self.show_login_net_panel = false;
-                    self.session_unauthorized_attempts = 0;
-                    self.push_toast(format!(
-                        "Аккаунт подхвачен из {browser}: {}",
-                        prof.display_name()
-                    ));
-                    self.auth = AuthPhase::Authenticated(prof);
-                    self.refresh_account_ids();
-                    if !self.api.net().config().keep_local_bridge_running {
-                        self.bridge_handle = None;
-                    }
-                    self.refresh_initial_library();
-                }
-                AsyncMessage::BrowserPickupResult(_, _, silent_if_missing, Err(e)) => {
-                    self.login_task = None;
-                    self.browser_signin_opened = false;
-                    self.browser_login_stage = None;
                     self.auth = AuthPhase::Required {
-                        error: if silent_if_missing { None } else { Some(e) },
+                        error: Some(format!(
+                            "SoundCloud отклонил сессию. Подключи её заново ({e})."
+                        )),
                     };
                 }
-                AsyncMessage::HomePlaylistLoaded(key, epoch, result) => {
-                    self.home_playlist_pending = self.home_playlist_pending.saturating_sub(1);
-                    if epoch == self.home_playlist_epoch && let Some(details) = result {
-                        for playlist in self.home_shelves.iter_mut().flat_map(|s| &mut s.playlists) {
-                            if Self::home_playlist_key(playlist) == key {
-                                if playlist.artwork_url.as_deref().is_none_or(str::is_empty) {
-                                    playlist.artwork_url = details.best_artwork_url();
-                                }
-                                if playlist.track_count == 0 {
-                                    playlist.track_count = details.track_count.max(details.tracks.len() as u64);
-                                }
+            }
+            AsyncMessage::SessionVerified(_, Err(rc_core::SessionVerifyError::Transient(e))) => {
+                self.session_unauthorized_attempts = 0;
+                // Сетевой/TLS/серверный сбой — НЕ сбрасываем токен и НЕ выкидываем из аккаунта.
+                tracing::warn!(
+                    "Session verification deferred due to transient error (keeping session): {e}"
+                );
+                if self.api.has_token() {
+                    let delay_secs = match self.session_reverify_attempts {
+                        0 => 5,
+                        1 => 15,
+                        2 => 30,
+                        _ => 60,
+                    };
+                    self.session_reverify_attempts =
+                        self.session_reverify_attempts.saturating_add(1);
+                    self.pending_session_reverify_at =
+                        Some(Instant::now() + std::time::Duration::from_secs(delay_secs));
+                }
+            }
+            AsyncMessage::RepostArchive(id, result) => {
+                self.archive_loading = false;
+                if self.api.current_profile().is_some_and(|p| p.id == id) {
+                    match result {
+                        Ok((list, sets)) => {
+                            self.archive = Some(Arc::new(list));
+                            self.archive_sets = Arc::new(sets);
+                        }
+                        Err(msg) => self.push_toast(msg),
+                    }
+                }
+            }
+            AsyncMessage::BrowserLaunchFailed => {
+                self.browser_signin_opened = false;
+                self.browser_login_stage = None;
+                if matches!(self.auth, AuthPhase::Required { .. }) {
+                    self.auth = AuthPhase::Required {
+                        error: Some(
+                            "Не удалось открыть браузер. Скопируй ссылку на вход.".to_string(),
+                        ),
+                    };
+                }
+            }
+            AsyncMessage::BrowserLoginStage(attempt, stage) => {
+                if attempt == self.login_attempt_id && matches!(self.auth, AuthPhase::SigningIn) {
+                    self.browser_login_stage = Some(stage);
+                }
+            }
+            AsyncMessage::LoginResult(attempt, generation, _)
+                if attempt != self.login_attempt_id
+                    || generation != self.api.session_generation()
+                    || !matches!(self.auth, AuthPhase::SigningIn) => {}
+            AsyncMessage::LoginResult(_, _, Ok(prof)) => {
+                self.login_task = None;
+                self.browser_login_stage = None;
+                self.pending_session_reverify_at = Some(
+                    Instant::now()
+                        + std::time::Duration::from_secs(600),
+                );
+                self.session_reverify_attempts = 0;
+                self.token_input.clear();
+                self.browser_signin_opened = false;
+                self.show_login_net_panel = false;
+                self.session_unauthorized_attempts = 0;
+                self.push_toast(format!("Вход выполнен: {}", prof.display_name()));
+                self.auth = AuthPhase::Authenticated(prof);
+                self.refresh_account_ids();
+                if !self.api.net().config().keep_local_bridge_running {
+                    self.bridge_handle = None;
+                }
+                self.refresh_initial_library();
+            }
+            AsyncMessage::LoginResult(_, _, Err(e)) => {
+                self.login_task = None;
+                self.browser_signin_opened = false;
+                self.browser_login_stage = None;
+                self.auth = AuthPhase::Required { error: Some(e) };
+            }
+            AsyncMessage::BrowserPickupResult(attempt, generation, _, _)
+                if attempt != self.login_attempt_id
+                    || generation != self.api.session_generation()
+                    || !matches!(self.auth, AuthPhase::SigningIn) => {}
+            AsyncMessage::BrowserPickupResult(_, _, _, Ok((prof, browser))) => {
+                self.login_task = None;
+                self.browser_login_stage = None;
+                self.pending_session_reverify_at = Some(
+                    Instant::now()
+                        + std::time::Duration::from_secs(600),
+                );
+                self.session_reverify_attempts = 0;
+                self.token_input.clear();
+                self.auth_email_input.clear();
+                self.show_cookie_input = false;
+                self.browser_signin_opened = false;
+                self.show_login_net_panel = false;
+                self.session_unauthorized_attempts = 0;
+                self.push_toast(format!(
+                    "Аккаунт подхвачен из {browser}: {}",
+                    prof.display_name()
+                ));
+                self.auth = AuthPhase::Authenticated(prof);
+                self.refresh_account_ids();
+                if !self.api.net().config().keep_local_bridge_running {
+                    self.bridge_handle = None;
+                }
+                self.refresh_initial_library();
+            }
+            AsyncMessage::BrowserPickupResult(_, _, silent_if_missing, Err(e)) => {
+                self.login_task = None;
+                self.browser_signin_opened = false;
+                self.browser_login_stage = None;
+                self.auth = AuthPhase::Required { error: None };
+                if silent_if_missing {
+                    return;
+                }
+                if rc_core::sc_auth::has_supported_login_browser() {
+                    self.push_toast(format!("{e} Войди один раз в окне браузера."));
+                    self.start_browser_auto_login(None);
+                } else {
+                    self.auth = AuthPhase::Required { error: Some(e) };
+                }
+            }
+            AsyncMessage::HomePlaylistLoaded(key, epoch, result) => {
+                self.home_playlist_pending = self.home_playlist_pending.saturating_sub(1);
+                if epoch == self.home_playlist_epoch
+                    && let Some(details) = result
+                {
+                    for playlist in self.home_shelves.iter_mut().flat_map(|s| &mut s.playlists) {
+                        if Self::home_playlist_key(playlist) == key {
+                            if playlist.artwork_url.as_deref().is_none_or(str::is_empty) {
+                                playlist.artwork_url = details.best_artwork_url();
+                            }
+                            if playlist.track_count == 0 {
+                                playlist.track_count =
+                                    details.track_count.max(details.tracks.len() as u64);
                             }
                         }
                     }
                 }
-                AsyncMessage::HomeLoaded(res) => {
-                    self.loading_home = false;
-                    match res {
-                        Ok(shelves) => {
-                            self.home_error = None;
-                            self.home_shelves = shelves;
-                            self.home_playlist_epoch = self.home_playlist_epoch.wrapping_add(1);
-                            self.home_playlist_requests.clear();
-                        }
-                        Err(e) => {
-                            self.home_error = Some(e.clone());
-                            self.push_toast(format!("Ошибка загрузки Home: {e}"));
-                        }
+            }
+            AsyncMessage::HomeLoaded(res) => {
+                self.loading_home = false;
+                match res {
+                    Ok(shelves) => {
+                        self.home_error = None;
+                        self.home_shelves = shelves;
+                        self.home_playlist_epoch = self.home_playlist_epoch.wrapping_add(1);
+                        self.home_playlist_requests.clear();
+                    }
+                    Err(e) => {
+                        self.home_error = Some(e.clone());
+                        self.push_toast(format!("Ошибка загрузки Home: {e}"));
                     }
                 }
-                AsyncMessage::StreamLoaded(append, res) => {
-                    self.loading_stream = false;
-                    if let Ok(paged) = res {
-                        self.stream_next_href = paged.next_href;
+            }
+            AsyncMessage::StreamLoaded(append, res) => {
+                self.loading_stream = false;
+                if let Ok(paged) = res {
+                    self.stream_next_href = paged.next_href;
+                    if append {
+                        let existing: HashSet<u64> =
+                            self.stream_items.iter().map(|i| i.track.id).collect();
+                        for item in paged.items {
+                            if !existing.contains(&item.track.id) {
+                                self.stream_items.push(item);
+                            }
+                        }
+                    } else {
+                        self.stream_items = paged.items;
+                    }
+                }
+            }
+            AsyncMessage::LikesLoaded(append, res) => {
+                self.loading_likes = false;
+                match res {
+                    Ok(paged) => {
+                        // A partial page cannot disprove a like. Only reconcile a complete result.
+                        if !append {
+                            self.likes_pages.clear();
+                        }
+                        self.likes_next_href = paged.next_href;
+                        if let Some(ref url) = self.likes_next_href
+                            && !self.likes_pages.insert(url.clone())
+                        {
+                            self.play_all_pending = None;
+                            self.likes_next_href = None;
+                            self.push_toast(
+                                "SoundCloud повторил страницу лайков. Загрузка остановлена.",
+                            );
+                        }
+                        if !append && self.likes_next_href.is_none() && self.likes_pages.is_empty()
+                        {
+                            let fresh: HashSet<u64> = paged.items.iter().map(|t| t.id).collect();
+                            for old in &self.likes {
+                                if !fresh.contains(&old.id) {
+                                    self.liked_ids.remove(&old.id);
+                                }
+                            }
+                        }
+                        for t in &paged.items {
+                            self.liked_ids.insert(t.id);
+                        }
                         if append {
-                            let existing: HashSet<u64> =
-                                self.stream_items.iter().map(|i| i.track.id).collect();
-                            for item in paged.items {
-                                if !existing.contains(&item.track.id) {
-                                    self.stream_items.push(item);
+                            let mut existing: HashSet<u64> =
+                                self.likes.iter().map(|t| t.id).collect();
+                            for t in paged.items {
+                                if existing.insert(t.id) {
+                                    self.likes.push(t);
                                 }
                             }
                         } else {
-                            self.stream_items = paged.items;
+                            self.likes = paged.items;
                         }
+                        self.likes_revision = self.likes_revision.wrapping_add(1);
+                    }
+                    Err(err) => {
+                        self.play_all_pending = None;
+                        self.push_toast(format!("Не удалось загрузить лайки: {err}"));
                     }
                 }
-                AsyncMessage::LikesLoaded(append, res) => {
-                    self.loading_likes = false;
-                    match res {
-                        Ok(paged) => {
-                            // A partial page cannot disprove a like. Only reconcile a complete result.
-                            if !append { self.likes_pages.clear(); }
-                            self.likes_next_href = paged.next_href;
-                            if let Some(ref url) = self.likes_next_href
-                                && !self.likes_pages.insert(url.clone()) {
-                                self.play_all_pending = None;
-                                self.likes_next_href = None;
-                                self.push_toast("SoundCloud повторил страницу лайков. Загрузка остановлена.");
+            }
+            AsyncMessage::ResolvedUrlLoaded(res) => {
+                self.loading_search = false;
+                match res {
+                    Ok(ResolvedEntity::Track(t)) => {
+                        self.push_toast(format!("Открыт трек: {}", t.title));
+                        self.open_track_hero(t);
+                    }
+                    Ok(ResolvedEntity::Playlist(pl)) => {
+                        self.push_toast(format!("Открыт плейлист: {}", pl.title));
+                        self.push_nav_snapshot();
+                        self.current_playlist_target = Some((pl.id, pl.urn.clone()));
+                        self.current_playlist = Some(Arc::new(pl));
+                        self.playlist_filter_cache = None;
+                        self.page = NavPage::PlaylistDetail;
+                    }
+                    Ok(ResolvedEntity::User(u)) => {
+                        self.push_toast(format!("Профиль: {}", u.display_name()));
+                        self.open_artist(u.id);
+                    }
+                    Err(e) => self.push_toast(format!("Не удалось открыть ссылку: {e}")),
+                }
+            }
+            AsyncMessage::PlaylistMutated(res, ok_msg) => {
+                self.playlist_create_pending = false;
+                match res {
+                    Ok(pl) => {
+                        self.push_toast(ok_msg);
+                        self.add_to_playlist_track = None;
+                        self.new_playlist_title.clear();
+                        if self
+                            .current_playlist
+                            .as_ref()
+                            .is_some_and(|p| p.id == pl.id)
+                        {
+                            self.open_playlist_ref(&pl);
+                        }
+                        self.load_playlists();
+                    }
+                    Err(e) if e == CHALLENGE_ERR_SENTINEL => {}
+                    Err(e) => self.push_toast(format!("Ошибка плейлиста: {e}")),
+                }
+            }
+            AsyncMessage::PlaylistDeleted(pid, res) => match res {
+                Ok(()) => {
+                    self.playlists.retain(|p| p.id != pid);
+                    if self.current_playlist.as_ref().is_some_and(|p| p.id == pid) {
+                        self.current_playlist = None;
+                        self.page = NavPage::Library;
+                    }
+                    self.push_toast(loc("Playlist deleted", "Плейлист удалён"));
+                }
+                Err(e) if e == CHALLENGE_ERR_SENTINEL => {}
+                Err(e) => self.push_toast(format!("Ошибка удаления: {e}")),
+            },
+            AsyncMessage::CommentPosted(tid, res) => match res {
+                Ok(c) => {
+                    let list = self.comments.entry(tid).or_default();
+                    list.push(c);
+                    list.sort_by_key(|x| x.timestamp_ms);
+                    self.push_toast(loc("Comment posted!", "Комментарий опубликован!"));
+                }
+                Err(e) if e == CHALLENGE_ERR_SENTINEL => {}
+                Err(e) => self.push_toast(format!("Ошибка комментария: {e}")),
+            },
+            AsyncMessage::SocialLoaded(res) => {
+                self.loading_social = false;
+                if let Ok(soc) = res {
+                    for u in &soc.followings {
+                        self.followed_ids.insert(u.id);
+                    }
+                    self.social = soc;
+                }
+            }
+            AsyncMessage::FriendActivityLoaded(uid, res) => {
+                if self
+                    .selected_friend
+                    .as_ref()
+                    .is_none_or(|friend| friend.id != uid)
+                {
+                    return;
+                }
+                self.loading_friend_activity = false;
+                if let Ok(tracks) = res {
+                    self.friend_activity = tracks;
+                }
+            }
+            AsyncMessage::ReelsLoaded(append, res) => {
+                self.loading_reels = false;
+                let fresh = fresh_reels(
+                    res.unwrap_or_default(),
+                    &self.reels_tracks,
+                    &self.reels_recent,
+                    &self.liked_ids,
+                );
+                if fresh.is_empty() {
+                    self.reels_retry = Some(Instant::now() + std::time::Duration::from_secs(20));
+                    self.reels_pending_step = false;
+                    self.push_toast("Нет новых рекомендаций. Повтори позже или обнови ленту.");
+                } else {
+                    self.reels_retry = None;
+                    self.reels_updated_at = Some(Instant::now());
+                    remember_reels(&mut self.reels_recent, &fresh);
+                    if !append {
+                        self.reels_tracks.clear();
+                        self.reels_index = 0;
+                        self.reels_base = 0;
+                        self.reels_pending_step = false;
+                    }
+                    self.reels_tracks.extend(fresh);
+                    let trim = reels_trim(self.reels_tracks.len(), self.reels_index);
+                    self.reels_tracks.drain(..trim);
+                    self.reels_base += trim;
+                    self.reels_index -= trim;
+                }
+            }
+            AsyncMessage::PlaylistsLoaded(generation, res) => {
+                if generation != self.api.session_generation() {
+                    return;
+                }
+                self.loading_playlists = false;
+                match res {
+                    Ok(pls) => self.playlists = pls,
+                    Err(err) => {
+                        self.push_toast(format!("Не удалось загрузить плейлисты: {err}"));
+                    }
+                }
+            }
+            AsyncMessage::HistoryLoaded(res) => {
+                self.loading_history = false;
+                if let Ok(h) = res {
+                    self.history = h.clone();
+                    self.history_arc = Arc::new(h);
+                }
+            }
+            AsyncMessage::SearchLoaded(query, res) => {
+                if self.search_query.trim() != query {
+                    return;
+                }
+                self.loading_search = false;
+                match res {
+                    Ok(sr) => self.search_results = sr,
+                    Err(e) => self.push_toast(format!("Ошибка поиска: {e}")),
+                }
+            }
+            AsyncMessage::LiveSearchLoaded(seq, q, res) => {
+                if seq == self.live_search_seq && self.search_query.trim() == q {
+                    self.live_search_loading = false;
+                    if let Ok(sr) = res {
+                        self.live_search_results = sr;
+                    }
+                }
+            }
+            AsyncMessage::ArtistLoaded(epoch, res) => {
+                if self.page != NavPage::Artist || epoch != self.navigation_epoch {
+                    return;
+                }
+                self.loading_artist = false;
+                match res {
+                    Ok(ap) => {
+                        self.current_artist_id = Some(ap.profile.id);
+                        self.current_artist = Some(Arc::new(ap));
+                    }
+                    Err(e) => self.push_toast(format!("Не удалось открыть артиста: {e}")),
+                }
+            }
+            AsyncMessage::PlaylistFullLoaded(epoch, res) => {
+                if self.page != NavPage::PlaylistDetail || epoch != self.navigation_epoch {
+                    return;
+                }
+                self.loading_playlist_detail = false;
+                match res {
+                    Ok(pl) => {
+                        self.current_playlist_target = Some((pl.id, pl.urn.clone()));
+                        self.current_playlist = Some(Arc::new(pl));
+                        self.playlist_filter_cache = None;
+                    }
+                    Err(e) => self.push_toast(format!("Ошибка загрузки плейлиста: {e}")),
+                }
+            }
+            AsyncMessage::LocalTracksLoaded(id, tracks, notify) => {
+                if id == self.local_scan {
+                    let count = tracks.len();
+                    self.local_tracks = tracks.clone();
+                    self.local_tracks_arc = Arc::new(tracks);
+                    if notify {
+                        self.push_toast(format!(
+                            "{}: {}",
+                            loc("Local tracks found", "Найдено локальных треков"),
+                            count
+                        ));
+                    }
+                }
+            }
+            AsyncMessage::OfflineListLoaded(entries) => {
+                self.offline_queue_arc =
+                    Arc::new(entries.iter().map(|e| e.track.clone()).collect());
+                self.offline = entries;
+            }
+            AsyncMessage::LikeIdsHydrated(account_id, ids, complete) => {
+                self.loading_like_ids = false;
+                if self.api.current_profile().map(|p| p.id) != Some(account_id) {
+                    return;
+                }
+                if complete {
+                    self.liked_ids.retain(|id| {
+                        ids.contains(id) || self.social_pending.contains(&(SocialKind::Like, *id))
+                    });
+                }
+                self.liked_ids.extend(ids.iter().copied());
+                let storage = self.api.storage();
+                let snapshot: Vec<u64> = self.liked_ids.iter().copied().collect();
+                self.rt.spawn_blocking(move || {
+                    let _ = if complete {
+                        storage.replace_social_ids(account_id, SocialKind::Like, &snapshot)
+                    } else {
+                        storage.merge_social_ids(account_id, SocialKind::Like, &snapshot)
+                    };
+                });
+            }
+            AsyncMessage::SecurityChallenge(action) => {
+                let account_id = match &action {
+                    ChallengeAction::Like { account_id, .. }
+                    | ChallengeAction::Follow { account_id, .. }
+                    | ChallengeAction::Repost { account_id, .. }
+                    | ChallengeAction::Comment { account_id, .. }
+                    | ChallengeAction::Playlist { account_id, .. }
+                    | ChallengeAction::EditPlaylist { account_id, .. }
+                    | ChallengeAction::DeletePlaylist { account_id, .. } => *account_id,
+                };
+                if self.api.current_profile().map(|p| p.id) == Some(account_id) {
+                    let like_datadome = match &action {
+                        ChallengeAction::Like { is_datadome, reason, .. } => {
+                            if let Some(ref perf) = self.perf {
+                                perf.record_error("like", reason);
                             }
-                            if !append && self.likes_next_href.is_none() && self.likes_pages.is_empty() {
-                                let fresh: HashSet<u64> = paged.items.iter().map(|t| t.id).collect();
-                                for old in &self.likes {
-                                    if !fresh.contains(&old.id) {
-                                        self.liked_ids.remove(&old.id);
-                                    }
-                                }
+                            Some(*is_datadome)
+                        }
+                        _ => None,
+                    };
+                    self.last_failed_like = None;
+                    if like_datadome.is_some() {
+                        self.like_alert_seq = self.like_alert_seq.wrapping_add(1);
+                    }
+                    self.security_challenge = Some(action);
+                    self.push_toast(match like_datadome {
+                        Some(true) => loc(
+                            "DataDome requested verification — open the SoundCloud window at the bottom right",
+                            "DataDome запросил проверку — открой окно SoundCloud справа внизу",
+                        ),
+                        Some(false) => loc(
+                            "SoundCloud rejected the like (HTTP 403) — open the SoundCloud window at the bottom right",
+                            "SoundCloud отклонил лайк (HTTP 403) — открой окно SoundCloud справа внизу",
+                        ),
+                        None => loc(
+                            "SoundCloud requested verification — open the verification window at the bottom right",
+                            "SoundCloud запросил проверку — откройте окно проверки справа внизу",
+                        ),
+                    });
+                }
+            }
+            AsyncMessage::LikeChecked(account_id, track, desired, result) => {
+                if self.api.current_profile().map(|profile| profile.id) != Some(account_id) {
+                    return;
+                }
+                self.social_pending.remove(&(SocialKind::Like, track.id));
+                match result {
+                    Ok(true) => {
+                        self.apply_confirmed_like(&track, desired);
+                        if matches!(&self.security_challenge, Some(ChallengeAction::Like { track: pending, .. }) if pending.id == track.id) {
+                            self.security_challenge = None;
+                        }
+                        self.push_toast(if desired { "Лайк поставлен" } else { "Лайк снят" });
+                    }
+                    Ok(false) => self.push_toast("SoundCloud пока не подтвердил изменение лайка."),
+                    Err(error) => self.push_toast(error),
+                }
+            }
+            AsyncMessage::ChallengeWindowClosed(epoch, action, result) => {
+                if self.inbox_epoch != epoch || self.challenge_task.take().is_none() {
+                    return;
+                }
+                match (&action, result) {
+                    (
+                        ChallengeAction::Like {
+                            account_id,
+                            track,
+                            desired,
+                            ..
+                        },
+                        Ok(rc_core::ChallengeOutcome::Applied),
+                    ) => {
+                        if self.api.current_profile().map(|p| p.id) == Some(*account_id) {
+                            self.apply_confirmed_like(track, *desired);
+                            if matches!(
+                                &self.security_challenge,
+                                Some(ChallengeAction::Like { track: pending, .. }) if pending.id == track.id
+                            ) {
+                                self.security_challenge = None;
                             }
-                            for t in &paged.items {
-                                self.liked_ids.insert(t.id);
-                            }
-                            if append {
-                                let mut existing: HashSet<u64> =
-                                    self.likes.iter().map(|t| t.id).collect();
-                                for t in paged.items {
-                                    if existing.insert(t.id) {
-                                        self.likes.push(t);
-                                    }
-                                }
+                            self.push_toast(if *desired {
+                                "Лайк поставлен"
                             } else {
-                                self.likes = paged.items;
+                                "Лайк снят"
+                            });
+                        }
+                    }
+                    (ChallengeAction::Like { .. }, Ok(rc_core::ChallengeOutcome::Closed)) => {
+                        self.security_challenge.get_or_insert(action);
+                        self.push_toast("Окно SoundCloud закрыто до подтверждения лайка.");
+                    }
+                    (_, Ok(_)) => {
+                        self.push_toast("Окно закрыто. Обнови страницу, чтобы увидеть изменения.");
+                    }
+                    (_, Err(error)) => {
+                        if let Some(ref perf) = self.perf {
+                            perf.record_error("like", &error);
+                        }
+                        if matches!(action, ChallengeAction::Like { .. }) {
+                            self.like_alert_seq = self.like_alert_seq.wrapping_add(1);
+                        }
+                        self.security_challenge.get_or_insert(action);
+                        self.push_toast(error);
+                    }
+                }
+            }
+            AsyncMessage::SocialUpdated(account_id, kind, id, desired, removed, result) => {
+                if self.api.current_profile().map(|p| p.id) != Some(account_id) {
+                    return;
+                }
+                self.social_pending.remove(&(kind, id));
+                match result {
+                    Ok(()) => {
+                        if kind == SocialKind::Like
+                            && self
+                                .last_failed_like
+                                .as_ref()
+                                .is_some_and(|(t, _)| t.id == id)
+                        {
+                            self.last_failed_like = None;
+                        }
+                    }
+                    Err(error) => {
+                        self.set_social_ui(kind, id, !desired);
+                        if kind == SocialKind::Like {
+                            let retry_track = if let Some((index, track)) = removed {
+                                let t_clone = track.clone();
+                                if !self.likes.iter().any(|t| t.id == id) {
+                                    self.likes.insert(index.min(self.likes.len()), track);
+                                }
+                                Some(t_clone)
+                            } else {
+                                let found = self.likes.iter().find(|t| t.id == id).cloned();
+                                if desired {
+                                    self.likes.retain(|t| t.id != id);
+                                }
+                                found
+                            };
+                            if error != CHALLENGE_ERR_SENTINEL
+                                && let Some(tr) = retry_track
+                            {
+                                self.last_failed_like = Some((tr, desired));
+                                self.like_alert_seq = self.like_alert_seq.wrapping_add(1);
                             }
                             self.likes_revision = self.likes_revision.wrapping_add(1);
                         }
-                        Err(err) => {
-                            self.play_all_pending = None;
-                            self.push_toast(format!("Не удалось загрузить лайки: {err}"));
-                        }
-                    }
-                }
-                AsyncMessage::ResolvedUrlLoaded(res) => {
-                    self.loading_search = false;
-                    match res {
-                        Ok(ResolvedEntity::Track(t)) => {
-                            self.push_toast(format!("Открыт трек: {}", t.title));
-                            self.open_track_hero(t);
-                        }
-                        Ok(ResolvedEntity::Playlist(pl)) => {
-                            self.push_toast(format!("Открыт плейлист: {}", pl.title));
-                            self.push_nav_snapshot();
-                            self.current_playlist_target = Some((pl.id, pl.urn.clone()));
-                            self.current_playlist = Some(Arc::new(pl));
-                            self.playlist_filter_cache = None;
-                            self.page = NavPage::PlaylistDetail;
-                        }
-                        Ok(ResolvedEntity::User(u)) => {
-                            self.push_toast(format!("Профиль: {}", u.display_name()));
-                            self.open_artist(u.id);
-                        }
-                        Err(e) => self.push_toast(format!("Не удалось открыть ссылку: {e}")),
-                    }
-                }
-                AsyncMessage::PlaylistMutated(res, ok_msg) => {
-                    self.playlist_create_pending = false;
-                    match res {
-                        Ok(pl) => {
-                            self.push_toast(ok_msg);
-                            self.add_to_playlist_track = None;
-                            self.new_playlist_title.clear();
-                            if self
-                                .current_playlist
-                                .as_ref()
-                                .is_some_and(|p| p.id == pl.id)
-                            {
-                                self.open_playlist_ref(&pl);
-                            }
-                            self.load_playlists();
-                        }
-                        Err(e) if e == CHALLENGE_ERR_SENTINEL => {}
-                        Err(e) => self.push_toast(format!("Ошибка плейлиста: {e}")),
-                    }
-                }
-                AsyncMessage::PlaylistDeleted(pid, res) => match res {
-                    Ok(()) => {
-                        self.playlists.retain(|p| p.id != pid);
-                        if self.current_playlist.as_ref().is_some_and(|p| p.id == pid) {
-                            self.current_playlist = None;
-                            self.page = NavPage::Library;
-                        }
-                        self.push_toast(loc("Playlist deleted", "Плейлист удалён"));
-                    }
-                    Err(e) if e == CHALLENGE_ERR_SENTINEL => {}
-                    Err(e) => self.push_toast(format!("Ошибка удаления: {e}")),
-                },
-                AsyncMessage::CommentPosted(tid, res) => match res {
-                    Ok(c) => {
-                        let list = self.comments.entry(tid).or_default();
-                        list.push(c);
-                        list.sort_by_key(|x| x.timestamp_ms);
-                        self.push_toast(loc("Comment posted!", "Комментарий опубликован!"));
-                    }
-                    Err(e) if e == CHALLENGE_ERR_SENTINEL => {}
-                    Err(e) => self.push_toast(format!("Ошибка комментария: {e}")),
-                },
-                AsyncMessage::SocialLoaded(res) => {
-                    self.loading_social = false;
-                    if let Ok(soc) = res {
-                        for u in &soc.followings {
-                            self.followed_ids.insert(u.id);
-                        }
-                        self.social = soc;
-                    }
-                }
-                AsyncMessage::FriendActivityLoaded(uid, res) => {
-                    if self
-                        .selected_friend
-                        .as_ref()
-                        .is_none_or(|friend| friend.id != uid)
-                    {
-                        return;
-                    }
-                    self.loading_friend_activity = false;
-                    if let Ok(tracks) = res {
-                        self.friend_activity = tracks;
-                    }
-                }
-                AsyncMessage::ReelsLoaded(append, res) => {
-                    self.loading_reels = false;
-                    let fresh = fresh_reels(res.unwrap_or_default(), &self.reels_tracks,
-                        &self.reels_recent, &self.liked_ids);
-                    if fresh.is_empty() {
-                        self.reels_retry = Some(Instant::now() + std::time::Duration::from_secs(20));
-                        self.reels_pending_step = false;
-                        self.push_toast("Нет новых рекомендаций. Повтори позже или обнови ленту.");
-                    } else {
-                        self.reels_retry = None;
-                        self.reels_updated_at = Some(Instant::now());
-                        remember_reels(&mut self.reels_recent, &fresh);
-                        if !append {
-                            self.reels_tracks.clear();
-                            self.reels_index = 0;
-                            self.reels_base = 0;
-                            self.reels_pending_step = false;
-                        }
-                        self.reels_tracks.extend(fresh);
-                        let trim = reels_trim(self.reels_tracks.len(), self.reels_index);
-                        self.reels_tracks.drain(..trim);
-                        self.reels_base += trim;
-                        self.reels_index -= trim;
-                    }
-                }
-                AsyncMessage::PlaylistsLoaded(generation, res) => {
-                    if generation != self.api.session_generation() { return; }
-                    self.loading_playlists = false;
-                    match res {
-                        Ok(pls) => self.playlists = pls,
-                        Err(err) => {
-                            self.push_toast(format!("Не удалось загрузить плейлисты: {err}"));
-                        }
-                    }
-                }
-                AsyncMessage::HistoryLoaded(res) => {
-                    self.loading_history = false;
-                    if let Ok(h) = res {
-                        self.history = h.clone();
-                        self.history_arc = Arc::new(h);
-                    }
-                }
-                AsyncMessage::SearchLoaded(query, res) => {
-                    if self.search_query.trim() != query {
-                        return;
-                    }
-                    self.loading_search = false;
-                    match res {
-                        Ok(sr) => self.search_results = sr,
-                        Err(e) => self.push_toast(format!("Ошибка поиска: {e}")),
-                    }
-                }
-                AsyncMessage::LiveSearchLoaded(seq, q, res) => {
-                    if seq == self.live_search_seq && self.search_query.trim() == q {
-                        self.live_search_loading = false;
-                        if let Ok(sr) = res {
-                            self.live_search_results = sr;
-                        }
-                    }
-                }
-                AsyncMessage::ArtistLoaded(epoch, res) => {
-                    if self.page != NavPage::Artist || epoch != self.navigation_epoch {
-                        return;
-                    }
-                    self.loading_artist = false;
-                    match res {
-                        Ok(ap) => {
-                            self.current_artist_id = Some(ap.profile.id);
-                            self.current_artist = Some(Arc::new(ap));
-                        }
-                        Err(e) => self.push_toast(format!("Не удалось открыть артиста: {e}")),
-                    }
-                }
-                AsyncMessage::PlaylistFullLoaded(epoch, res) => {
-                    if self.page != NavPage::PlaylistDetail || epoch != self.navigation_epoch {
-                        return;
-                    }
-                    self.loading_playlist_detail = false;
-                    match res {
-                        Ok(pl) => {
-                            self.current_playlist_target = Some((pl.id, pl.urn.clone()));
-                            self.current_playlist = Some(Arc::new(pl));
-                            self.playlist_filter_cache = None;
-                        }
-                        Err(e) => self.push_toast(format!("Ошибка загрузки плейлиста: {e}")),
-                    }
-                }
-                AsyncMessage::LocalTracksLoaded(id, tracks, notify) => {
-                    if id == self.local_scan {
-                        let count = tracks.len();
-                        self.local_tracks = tracks.clone();
-                        self.local_tracks_arc = Arc::new(tracks);
-                        if notify {
-                            self.push_toast(format!(
-                                "{}: {}",
-                                loc("Local tracks found", "Найдено локальных треков"),
-                                count
-                            ));
-                        }
-                    }
-                }
-                AsyncMessage::OfflineListLoaded(entries) => {
-                    self.offline_queue_arc =
-                        Arc::new(entries.iter().map(|e| e.track.clone()).collect());
-                    self.offline = entries;
-                }
-                AsyncMessage::SecurityChallenge(action) => {
-                    let account_id = match &action {
-                        ChallengeAction::Like { account_id, .. }
-                        | ChallengeAction::Follow { account_id, .. }
-                        | ChallengeAction::Repost { account_id, .. }
-                        | ChallengeAction::Comment { account_id, .. }
-                        | ChallengeAction::Playlist { account_id, .. }
-                        | ChallengeAction::EditPlaylist { account_id, .. }
-                        | ChallengeAction::DeletePlaylist { account_id, .. } => *account_id,
-                    };
-                    if self.api.current_profile().map(|p| p.id) == Some(account_id) {
-                        self.last_failed_like = None;
-                        self.security_challenge = Some(action);
-                    }
-                }
-                AsyncMessage::SocialUpdated(account_id, kind, id, desired, removed, result) => {
-                    if self.api.current_profile().map(|p| p.id) != Some(account_id) {
-                        return;
-                    }
-                    self.social_pending.remove(&(kind, id));
-                    match result {
-                        Ok(()) => {
+                        if error != CHALLENGE_ERR_SENTINEL {
                             if kind == SocialKind::Like
-                                && self.last_failed_like.as_ref().is_some_and(|(t, _)| t.id == id)
+                                && let Some(ref perf) = self.perf
                             {
-                                self.last_failed_like = None;
-                            }
-                        }
-                        Err(error) => {
-                            self.set_social_ui(kind, id, !desired);
-                            if kind == SocialKind::Like {
-                                let retry_track = if let Some((index, track)) = removed {
-                                    let t_clone = track.clone();
-                                    if !self.likes.iter().any(|t| t.id == id) {
-                                        self.likes.insert(index.min(self.likes.len()), track);
-                                    }
-                                    Some(t_clone)
-                                } else {
-                                    let found = self.likes.iter().find(|t| t.id == id).cloned();
-                                    if desired {
-                                        self.likes.retain(|t| t.id != id);
-                                    }
-                                    found
-                                };
-                                if error != CHALLENGE_ERR_SENTINEL && let Some(tr) = retry_track {
-                                    self.last_failed_like = Some((tr, desired));
-                                }
-                                self.likes_revision = self.likes_revision.wrapping_add(1);
-                            }
-                            if error != CHALLENGE_ERR_SENTINEL {
-                                self.push_toast(error);
-                            }
-                        }
-                    }
-                }
-                AsyncMessage::WaveformLoaded(id, peaks) => {
-                    self.waveforms_pending.remove(&id);
-                    if let Some(peaks) = peaks {
-                        self.waveforms_retry_after.remove(&id);
-                        self.waveforms.insert(id, peaks);
-                    } else {
-                        self.waveforms_retry_after
-                            .insert(id, Instant::now() + std::time::Duration::from_secs(15));
-                    }
-                }
-                AsyncMessage::CommentsLoaded(id, list) => {
-                    self.comments_pending.remove(&id);
-                    if let Some(list) = list {
-                        self.comments_retry_after.remove(&id);
-                        self.comments.insert(id, list);
-                    } else {
-                        self.comments_retry_after
-                            .insert(id, Instant::now() + std::time::Duration::from_secs(15));
-                    }
-                }
-                AsyncMessage::DiagnosticsDone(rep) => {
-                    self.diag_running = false;
-                    let cache = self.api.net().export_strategy_cache();
-                    let _ = self.api.storage().set_json("net_strategy_cache_v1", &cache);
-                    self.diag_report = Some(rep);
-                }
-                AsyncMessage::SelftestDone(res) => {
-                    self.selftest_running = false;
-                    self.selftest_status = Some(res.message.clone());
-                    let cache = self.api.net().export_strategy_cache();
-                    let _ = self.api.storage().set_json("net_strategy_cache_v1", &cache);
-                    self.push_toast(format!("Анти-блок: {}", res.message));
-                }
-                AsyncMessage::PlaylistImported(Ok(report)) => {
-                    self.import_running = false;
-                    self.import_error = None;
-                    self.import_name = format!("Импорт · {}", report.platform.title());
-                    self.import_review = Some(report);
-                }
-                AsyncMessage::ImportCandidates(index, result) => {
-                    self.import_lookup = None;
-                    match result {
-                        Ok(candidates) => {
-                            if let Some(row) = self
-                                .import_review
-                                .as_mut()
-                                .and_then(|rep| rep.rows.get_mut(index))
-                            {
-                                row.selected = if candidates.len() == 1 {
-                                    Some(candidates[0].id)
-                                } else {
-                                    None
-                                };
-                                row.candidates = candidates;
-                                row.lookup_failed = false;
-                            }
-                        }
-                        Err(error) => {
-                            if let Some(row) = self
-                                .import_review
-                                .as_mut()
-                                .and_then(|rep| rep.rows.get_mut(index))
-                            {
-                                row.lookup_failed = true;
+                                perf.record_error("like", &error);
                             }
                             self.push_toast(error);
                         }
                     }
-                    if let Some((next_idx, next_query)) = self.import_retry_queue.pop() {
-                        self.lookup_import_row(next_idx, next_query);
-                    }
                 }
-                AsyncMessage::PlaylistImported(Err(e)) => {
-                    self.import_running = false;
-                    self.import_error = Some(e);
+            }
+            AsyncMessage::WaveformLoaded(id, peaks) => {
+                self.waveforms_pending.remove(&id);
+                if let Some(peaks) = peaks {
+                    self.waveforms_retry_after.remove(&id);
+                    self.waveforms.insert(id, peaks);
+                } else {
+                    self.waveforms_retry_after
+                        .insert(id, Instant::now() + std::time::Duration::from_secs(15));
                 }
-                AsyncMessage::BridgeStarted(Ok((_port, handle))) => {
-                    self.bridge_handle = Some(handle);
+            }
+            AsyncMessage::CommentsLoaded(id, list) => {
+                self.comments_pending.remove(&id);
+                if let Some(list) = list {
+                    self.comments_retry_after.remove(&id);
+                    self.comments.insert(id, list);
+                } else {
+                    self.comments_retry_after
+                        .insert(id, Instant::now() + std::time::Duration::from_secs(15));
                 }
-                AsyncMessage::BridgeStarted(Err(e)) => {
-                    self.push_toast(format!("Локальный мост: {e}"));
-                }
-                AsyncMessage::LyricsLoaded(tid, request, mut lyrics) => {
-                    if tid != self.lyrics_track_id || request != self.lyrics_fetch_id {
-                        return;
-                    }
-                    self.lyrics_loading = false;
-                    if self.current_lyrics.as_ref().is_some_and(|l| l.alignment_revision > 0) {
-                        return;
-                    }
-                    let storage = self.api.storage();
-                    if lyrics.alignment_revision == 0
-                        && let Some(offset) = storage.get_json::<f64>(&lyrics_version_offset_key(&lyrics))
-                    {
-                        lyrics.offset_secs = offset;
-                    }
-                    let to_save = lyrics.clone();
-                    self.rt.spawn_blocking(move || {
-                        let _ = storage.set_json(&format!("lyrics_v2_{tid}"), &to_save);
-                    });
-                    self.lyrics_revision = self.lyrics_revision.wrapping_add(1);
-                    self.current_lyrics = Some(lyrics);
-                }
-                AsyncMessage::WhisperDone(tid, job, result) => {
-                    if tid != self.lyrics_track_id || job != self.lyrics_whisper_job {
-                        return;
-                    }
-                    self.lyrics_whisper_running = false;
-                    self.lyrics_whisper_cancel = None;
-                    *self.lyrics_whisper_progress.lock() = None;
-                    match result {
-                        Ok(lyrics) => {
-                            let storage = self.api.storage();
-                            let to_save = lyrics.clone();
-                            self.rt.spawn_blocking(move || {
-                                let _ = storage
-                                    .set_json(&format!("lyrics_alignment_v1_{tid}"), &to_save);
-                                let _ = storage.set_json(&format!("lyrics_v2_{tid}"), &to_save);
-                            });
-                            self.lyrics_revision = self.lyrics_revision.wrapping_add(1);
-                            self.lyrics_whisper_error = None;
-                            self.current_lyrics = Some(lyrics);
+            }
+            AsyncMessage::DiagnosticsDone(rep) => {
+                self.diag_running = false;
+                let cache = self.api.net().export_strategy_cache();
+                let _ = self.api.storage().set_json("net_strategy_cache_v1", &cache);
+                self.diag_report = Some(rep);
+            }
+            AsyncMessage::SelftestDone(res) => {
+                self.selftest_running = false;
+                self.selftest_status = Some(res.message.clone());
+                let cache = self.api.net().export_strategy_cache();
+                let _ = self.api.storage().set_json("net_strategy_cache_v1", &cache);
+                self.push_toast(format!("Анти-блок: {}", res.message));
+            }
+            AsyncMessage::PlaylistImported(Ok(report)) => {
+                self.import_running = false;
+                self.import_error = None;
+                self.import_name = format!("Импорт · {}", report.platform.title());
+                self.import_review = Some(report);
+            }
+            AsyncMessage::ImportCandidates(index, result) => {
+                self.import_lookup = None;
+                match result {
+                    Ok(candidates) => {
+                        if let Some(row) = self
+                            .import_review
+                            .as_mut()
+                            .and_then(|rep| rep.rows.get_mut(index))
+                        {
+                            row.selected = if candidates.len() == 1 {
+                                Some(candidates[0].id)
+                            } else {
+                                None
+                            };
+                            row.candidates = candidates;
+                            row.lookup_failed = false;
                         }
-                        Err(error) => self.lyrics_whisper_error = Some(error),
+                    }
+                    Err(error) => {
+                        if let Some(row) = self
+                            .import_review
+                            .as_mut()
+                            .and_then(|rep| rep.rows.get_mut(index))
+                        {
+                            row.lookup_failed = true;
+                        }
+                        self.push_toast(error);
                     }
                 }
-                AsyncMessage::NetConfigSaved {
-                    cfg,
-                    result,
-                    success_toast,
-                    probe_after,
-                } => {
-                    self.net_config_saving = false;
-                    match result {
-                        Ok(()) => {
-                            self.net_config_error = None;
-                            self.net_draft.on_save_result(Ok(&cfg));
-                            if let Some(msg) = success_toast {
-                                self.push_toast(msg);
-                            }
-                            if probe_after {
-                                let net = self.api.net();
-                                self.rt.spawn(async move {
-                                    let _ = net.probe_connectivity().await;
-                                });
-                            }
-                        }
-                        Err(err) => {
-                            let msg = format!("Не удалось сохранить настройки сети в SQLite: {err}");
-                            self.net_config_error = Some(msg.clone());
-                            self.net_draft.on_save_result(Err(&msg));
+                if let Some((next_idx, next_query)) = self.import_retry_queue.pop() {
+                    self.lookup_import_row(next_idx, next_query);
+                }
+            }
+            AsyncMessage::PlaylistImported(Err(e)) => {
+                self.import_running = false;
+                self.import_error = Some(e);
+            }
+            AsyncMessage::BridgeStarted(Ok((_port, handle))) => {
+                self.bridge_handle = Some(handle);
+            }
+            AsyncMessage::BridgeStarted(Err(e)) => {
+                self.push_toast(format!("Локальный мост: {e}"));
+            }
+            AsyncMessage::LyricsLoaded(tid, request, mut lyrics) => {
+                if tid != self.lyrics_track_id || request != self.lyrics_fetch_id {
+                    return;
+                }
+                self.lyrics_loading = false;
+                if self
+                    .current_lyrics
+                    .as_ref()
+                    .is_some_and(|l| l.alignment_revision > 0)
+                {
+                    return;
+                }
+                let storage = self.api.storage();
+                if lyrics.alignment_revision == 0
+                    && let Some(offset) =
+                        storage.get_json::<f64>(&lyrics_version_offset_key(&lyrics))
+                {
+                    lyrics.offset_secs = offset;
+                }
+                let to_save = lyrics.clone();
+                self.rt.spawn_blocking(move || {
+                    let _ = storage.set_json(&format!("lyrics_v2_{tid}"), &to_save);
+                });
+                self.lyrics_revision = self.lyrics_revision.wrapping_add(1);
+                self.current_lyrics = Some(lyrics);
+            }
+            AsyncMessage::NetConfigSaved {
+                cfg,
+                result,
+                success_toast,
+                probe_after,
+            } => {
+                self.net_config_saving = false;
+                match result {
+                    Ok(()) => {
+                        self.net_config_error = None;
+                        self.net_draft.on_save_result(Ok(&cfg));
+                        if let Some(msg) = success_toast {
                             self.push_toast(msg);
                         }
+                        if probe_after {
+                            let net = self.api.net();
+                            self.rt.spawn(async move {
+                                let _ = net.probe_connectivity().await;
+                            });
+                        }
+                    }
+                    Err(err) => {
+                        let msg = format!("Не удалось сохранить настройки сети в SQLite: {err}");
+                        self.net_config_error = Some(msg.clone());
+                        self.net_draft.on_save_result(Err(&msg));
+                        self.push_toast(msg);
                     }
                 }
-                AsyncMessage::NetDraftProbeDone(res) => {
-                    self.net_draft.probe_testing = false;
-                    self.net_draft.probe_result = Some(res);
+            }
+            AsyncMessage::NetDraftProbeDone(res) => {
+                self.net_draft.probe_testing = false;
+                self.net_draft.probe_result = Some(res);
+            }
+            AsyncMessage::MediaCacheCleared(report) => {
+                let mb = report.freed_bytes as f64 / (1024.0 * 1024.0);
+                if report.is_complete() {
+                    self.push_toast(format!(
+                        "Кэш очищен: удалено {} файлов ({:.1} MB)",
+                        report.deleted_files, mb
+                    ));
+                } else {
+                    self.push_toast(format!(
+                        "Кэш очищен частично: удалено {} ({:.1} MB), занято/пропущено {} файлов",
+                        report.deleted_files, mb, report.skipped_files
+                    ));
                 }
-                AsyncMessage::MediaCacheCleared(report) => {
-                    let mb = report.freed_bytes as f64 / (1024.0 * 1024.0);
-                    if report.is_complete() {
-                        self.push_toast(format!(
-                            "Кэш очищен: удалено {} файлов ({:.1} MB)",
-                            report.deleted_files, mb
-                        ));
-                    } else {
-                        self.push_toast(format!(
-                            "Кэш очищен частично: удалено {} ({:.1} MB), занято/пропущено {} файлов",
-                            report.deleted_files, mb, report.skipped_files
-                        ));
-                    }
-                }
-                AsyncMessage::Toast(t) => self.push_toast(t),
+            }
+            AsyncMessage::Toast(t) => self.push_toast(t),
         }
     }
 
     pub fn attach_egui_ctx(&self, ctx: egui::Context) {
         *self.repaint_ctx.write() = Some(ctx);
+    }
+
+    pub fn attach_perf(&mut self, perf: rc_ui_core::perf::PerfTelemetry) {
+        self.perf = Some(perf);
     }
 
     fn poll_updates(&mut self) {
@@ -1506,10 +1675,26 @@ impl DataHub {
                 UpdateEvent::Launched(result) => {
                     self.update_downloading = false;
                     match result {
-                        Ok(()) => {
+                        Ok(UpdateLaunchOutcome::SetupLaunched) => {
                             self.update_available = None;
                             self.update_status = Some("Setup открыт. Выйди из Rustsound через трей и подтверди обновление.".into());
                             self.push_toast("Обновление проверено. Подтверди установку в Setup.");
+                        }
+                        Ok(UpdateLaunchOutcome::SelfUpdatedRestarting) => {
+                            self.update_available = None;
+                            self.update_status = Some("Обновление установлено. Перезапуск Rustsound…".into());
+                            self.push_toast("Обновление установлено — перезапуск…");
+                            self.pending_update_restart = true;
+                        }
+                        Ok(UpdateLaunchOutcome::ExternalPackageManager {
+                            manager,
+                            command,
+                            release_url,
+                        }) => {
+                            self.update_status = Some(format!(
+                                "Обновление через {manager}:\n{command}\n{release_url}"
+                            ));
+                            self.push_toast(format!("Обновите Rustsound через {manager}"));
                         }
                         Err(error) => {
                             self.update_status = Some(format!("Обновление: {error}"));
@@ -1573,16 +1758,37 @@ impl DataHub {
         let net = self.api.net();
         self.rt.spawn(async move {
             let mut last = Instant::now();
-            let result = rc_core::download_and_launch_update(&net, manifest, move |done, total| {
+            let on_prog = move |done, total| {
                 if last.elapsed() >= std::time::Duration::from_millis(250)
                     || (total > 0 && done == total)
                 {
                     progress.send(UpdateEvent::Progress(done, total));
                     last = Instant::now();
                 }
-            })
-            .await
-            .map_err(|e| e.to_string());
+            };
+            #[cfg(target_os = "linux")]
+            let result = rc_core::download_and_apply_linux_update(&net, manifest, on_prog)
+                .await
+                .map(|apply| match apply {
+                    rc_core::UpdateApplyResult::SelfUpdated => {
+                        UpdateLaunchOutcome::SelfUpdatedRestarting
+                    }
+                    rc_core::UpdateApplyResult::ExternalPackageManager {
+                        manager,
+                        command,
+                        release_url,
+                    } => UpdateLaunchOutcome::ExternalPackageManager {
+                        manager,
+                        command,
+                        release_url,
+                    },
+                })
+                .map_err(|e| e.to_string());
+            #[cfg(not(target_os = "linux"))]
+            let result = rc_core::download_and_launch_update(&net, manifest, on_prog)
+                .await
+                .map(|()| UpdateLaunchOutcome::SetupLaunched)
+                .map_err(|e| e.to_string());
             inbox.send(UpdateEvent::Launched(result));
         });
     }
@@ -1622,21 +1828,16 @@ impl DataHub {
         let inbox = self.inbox.clone();
         self.rt.spawn(async move {
             let generation = api.session_generation();
-            // Do not cancel an in-flight single-use refresh token exchange.
-            let res = if api.has_refresh_session() {
-                api.verify_saved_session_status().await
-            } else {
-                match tokio::time::timeout(
-                    std::time::Duration::from_secs(45),
-                    api.verify_saved_session_status(),
-                )
-                .await
-                {
-                    Ok(result) => result,
-                    Err(_) => Err(rc_core::SessionVerifyError::Transient(
-                        "Таймаут проверки сессии".into(),
-                    )),
-                }
+            let res = match tokio::time::timeout(
+                std::time::Duration::from_secs(45),
+                api.verify_saved_session_status(),
+            )
+            .await
+            {
+                Ok(result) => result,
+                Err(_) => Err(rc_core::SessionVerifyError::Transient(
+                    "Таймаут проверки сессии".into(),
+                )),
             };
             if api.session_generation() == generation {
                 inbox.send(AsyncMessage::SessionVerified(generation, res));
@@ -1719,25 +1920,21 @@ impl DataHub {
         self.import_retry_queue.clear();
     }
 
-    /// Автоматически подхватывает аккаунт SoundCloud из установленных браузеров Windows.
-    pub fn maybe_auto_pickup_browser_account(&mut self) {
-        if self.auto_pickup_attempted || self.api.has_token() {
-            return;
-        }
-        self.auto_pickup_attempted = true;
-        self.start_browser_cookie_pickup(true);
+    pub fn select_login_browser(&mut self, browser_id: Option<String>) {
+        self.selected_login_browser = browser_id.clone();
+        self.api.set_preferred_browser_id(browser_id);
     }
 
-    pub fn start_browser_cookie_pickup(&mut self, silent_if_missing: bool) {
+    /// Явный (только по клику пользователя) импорт активной сессии SoundCloud из Firefox/Gecko.
+    pub fn start_firefox_cookie_pickup(&mut self) {
         if matches!(self.auth, AuthPhase::SigningIn | AuthPhase::CheckingSaved) {
             return;
         }
-        self.auto_pickup_attempted = true;
         self.login_attempt_id = self.login_attempt_id.wrapping_add(1);
         let attempt = self.login_attempt_id;
         self.pending_session_reverify_at = None;
         self.browser_signin_opened = false;
-        self.browser_login_stage = Some(rc_core::auth::BrowserLoginStage::ScanningBrowsers);
+        self.browser_login_stage = Some(rc_core::LoginStage::ScanningBrowsers);
         self.auth = AuthPhase::SigningIn;
         let api = self.api.clone();
         let inbox = self.inbox.clone();
@@ -1745,7 +1942,7 @@ impl DataHub {
         let generation = api.session_generation();
         let task = self.rt.spawn(async move {
             let result = api
-                .login_from_installed_browsers(move |stage| {
+                .login_from_firefox(move |stage| {
                     stage_inbox.send(AsyncMessage::BrowserLoginStage(attempt, stage));
                 })
                 .await
@@ -1757,10 +1954,7 @@ impl DataHub {
             };
             if api.session_generation() == expected {
                 inbox.send(AsyncMessage::BrowserPickupResult(
-                    attempt,
-                    expected,
-                    silent_if_missing,
-                    result,
+                    attempt, expected, false, result,
                 ));
             }
         });
@@ -1768,8 +1962,8 @@ impl DataHub {
     }
 
     /// Обработка поля «Your email address or profile URL» + кнопки Continue:
-    /// если вставлена cookie / oauth_token — входит сразу по токену, иначе запускает
-    /// браузерный вход SoundCloud со встроенным обходом и автоподхватом.
+    /// если вставлена cookie / oauth_token — входит сразу по токену, иначе открывает
+    /// выбранный (или системный по умолчанию) браузер с встроенным обходом.
     pub fn submit_email_or_cookie(&mut self) {
         let trimmed = self.auth_email_input.trim().to_string();
         if !trimmed.is_empty()
@@ -1780,16 +1974,26 @@ impl DataHub {
             self.token_input = trimmed;
             self.auth_email_input.clear();
             self.submit_manual_token();
-        } else if rc_core::auth::has_supported_login_browser() {
-            self.start_browser_auto_login();
+        } else if rc_core::sc_auth::has_supported_login_browser() {
+            let prefill = (!trimmed.is_empty()).then_some(trimmed);
+            self.start_browser_auto_login(prefill);
         } else {
             self.open_signin_page();
         }
     }
 
-    /// Открывает изолированный браузер со встроенным DPI-обходом (без VPN) и автоматически
-    /// подхватывает cookie `oauth_token` после входа через Google / Facebook / Apple / Email.
-    pub fn start_browser_auto_login(&mut self) {
+    /// Explicitly clears the persistent sign-in browser profile (Google/Apple/SC cookies & cache).
+    pub fn reset_browser_signin_profile(&mut self) {
+        self.api.reset_browser_signin_profile();
+        self.push_toast(loc(
+            "Browser profile will be reset on next sign-in",
+            "Профиль браузера будет сброшен при следующем входе",
+        ));
+    }
+
+    /// Открывает настоящий установленный (или выбранный пользователем) браузер со встроенным
+    /// PAC-обходом (без WebView2 и без регистрации OAuth-приложения).
+    pub fn start_browser_auto_login(&mut self, prefill_email: Option<String>) {
         if matches!(self.auth, AuthPhase::SigningIn | AuthPhase::CheckingSaved) {
             return;
         }
@@ -1797,7 +2001,15 @@ impl DataHub {
         let attempt = self.login_attempt_id;
         self.pending_session_reverify_at = None;
         self.browser_signin_opened = true;
-        self.browser_login_stage = Some(rc_core::auth::BrowserLoginStage::LaunchingBrowser);
+        let preferred = self.selected_login_browser.clone();
+        let label = self
+            .available_login_browsers
+            .iter()
+            .find(|b| preferred.as_deref() == Some(b.id.as_str()))
+            .or_else(|| self.available_login_browsers.first())
+            .map(|b| b.display_name.clone())
+            .unwrap_or_else(|| "браузер по умолчанию".to_string());
+        self.browser_login_stage = Some(rc_core::LoginStage::LaunchingBrowser(label));
         self.auth = AuthPhase::SigningIn;
         let api = self.api.clone();
         let inbox = self.inbox.clone();
@@ -1805,9 +2017,13 @@ impl DataHub {
         let generation = api.session_generation();
         let task = self.rt.spawn(async move {
             let result = api
-                .login_via_browser_with_stage(move |stage| {
-                    stage_inbox.send(AsyncMessage::BrowserLoginStage(attempt, stage));
-                })
+                .login_via_browser_with_stage(
+                    preferred.as_deref(),
+                    prefill_email.as_deref(),
+                    move |stage| {
+                        stage_inbox.send(AsyncMessage::BrowserLoginStage(attempt, stage));
+                    },
+                )
                 .await
                 .map_err(|e| format!("{e:#}"));
             let expected = if result.is_ok() {
@@ -1834,8 +2050,7 @@ impl DataHub {
         self.verify_saved_session();
     }
 
-    /// Default, server-free entry point. The browser handles credentials and challenges.
-    /// A browser login alone does not grant Rustsound API access.
+    /// Opens SoundCloud sign-in directly in the system default browser.
     pub fn open_signin_page(&mut self) {
         if matches!(self.auth, AuthPhase::SigningIn | AuthPhase::CheckingSaved) {
             return;
@@ -1844,39 +2059,10 @@ impl DataHub {
         self.auth = AuthPhase::Required { error: None };
         let inbox = self.inbox.clone();
         self.rt.spawn_blocking(move || {
-            if !rc_core::auth::open_in_default_browser(rc_core::auth::SOUNDCLOUD_SIGNIN_URL) {
+            if !rc_core::sc_auth::open_in_default_browser(rc_core::sc_auth::SOUNDCLOUD_SIGNIN_URL) {
                 inbox.send(AsyncMessage::BrowserLaunchFailed);
             }
         });
-    }
-
-    /// Optional future official integration, never selected implicitly.
-    pub fn open_official_signin(&mut self) {
-        if matches!(self.auth, AuthPhase::SigningIn | AuthPhase::CheckingSaved)
-            || !rc_core::oauth::configured()
-        {
-            return;
-        }
-        self.login_attempt_id = self.login_attempt_id.wrapping_add(1);
-        let attempt = self.login_attempt_id;
-        self.pending_session_reverify_at = None;
-        self.browser_signin_opened = true;
-        self.auth = AuthPhase::SigningIn;
-        let api = self.api.clone();
-        let inbox = self.inbox.clone();
-        let generation = api.session_generation();
-        let task = self.rt.spawn(async move {
-            let result = api.login_official().await.map_err(|e| e.to_string());
-            let expected = if result.is_ok() {
-                generation.wrapping_add(1)
-            } else {
-                generation
-            };
-            if api.session_generation() == expected {
-                inbox.send(AsyncMessage::LoginResult(attempt, expected, result));
-            }
-        });
-        self.login_task = Some(task.abort_handle());
     }
 
     pub fn cancel_signin(&mut self) {
@@ -1938,7 +2124,6 @@ impl DataHub {
         self.token_input.clear();
         self.auth_email_input.clear();
         self.show_cookie_input = false;
-        self.auto_pickup_attempted = true;
         let error = self
             .api
             .logout()
@@ -1986,6 +2171,9 @@ impl DataHub {
         self.reposted_ids.clear();
         self.social_pending.clear();
         self.security_challenge = None;
+        self.last_failed_like = None;
+        self.like_alert_seq = 0;
+        self.cancel_challenge_window();
         self.social = SocialOverview::default();
         self.selected_friend = None;
         self.friend_activity.clear();
@@ -2011,6 +2199,7 @@ impl DataHub {
         self.loading_home = false;
         self.loading_stream = false;
         self.loading_likes = false;
+        self.loading_like_ids = false;
         self.loading_playlists = false;
         self.last_failed_like = None;
         self.loading_history = false;
@@ -2066,8 +2255,9 @@ impl DataHub {
             }
         }
         if cfg.mode == rc_net::NetMode::UpstreamProxy && cfg.upstream_proxy.is_none() {
-            let msg = "Для режима «Через прокси» укажи адрес прокси (socks5://, http:// или https://)."
-                .to_string();
+            let msg =
+                "Для режима «Через прокси» укажи адрес прокси (socks5://, http:// или https://)."
+                    .to_string();
             self.net_config_error = Some(msg.clone());
             self.push_toast(msg);
             return false;
@@ -2103,9 +2293,9 @@ impl DataHub {
                 net.update_config(cfg_for_db);
                 Ok::<(), anyhow::Error>(())
             })
-                .await
-                .map_err(|e| format!("Задача сохранения прервана: {e}"))
-                .and_then(|r| r.map_err(|e| format!("{e:#}")));
+            .await
+            .map_err(|e| format!("Задача сохранения прервана: {e}"))
+            .and_then(|r| r.map_err(|e| format!("{e:#}")));
             inbox.send(AsyncMessage::NetConfigSaved {
                 cfg,
                 result: res,
@@ -2187,10 +2377,16 @@ impl DataHub {
     /// Explicitly resets corrupted local playlists after user confirmation (backup was already saved).
     pub fn reset_corrupt_local_playlists(&mut self) {
         self.local_playlists.clear();
-        match self.api.storage().save_local_playlists(&self.local_playlists) {
+        match self
+            .api
+            .storage()
+            .save_local_playlists(&self.local_playlists)
+        {
             Ok(()) => {
                 self.local_playlists_corrupt_error = None;
-                self.push_toast("Локальные плейлисты сброшены (резервная копия сохранена в SQLite).");
+                self.push_toast(
+                    "Локальные плейлисты сброшены (резервная копия сохранена в SQLite).",
+                );
             }
             Err(err) => {
                 self.push_toast(format!("Не удалось сбросить локальные плейлисты: {err:#}"));
@@ -2228,7 +2424,11 @@ impl DataHub {
             .saturating_add(1);
         let lp = rc_core::LocalPlaylist::new(next_id, clean.clone(), tracks);
         self.local_playlists.insert(0, lp);
-        if let Err(err) = self.api.storage().save_local_playlists(&self.local_playlists) {
+        if let Err(err) = self
+            .api
+            .storage()
+            .save_local_playlists(&self.local_playlists)
+        {
             self.local_playlists.retain(|p| p.id != next_id);
             self.push_toast(format!("Не удалось сохранить локальный плейлист: {err:#}"));
             return;
@@ -2246,10 +2446,18 @@ impl DataHub {
             return;
         }
         let prev = self.local_playlists.clone();
-        let Some(pl) = self.local_playlists.iter_mut().find(|p| p.id == playlist_id) else {
+        let Some(pl) = self
+            .local_playlists
+            .iter_mut()
+            .find(|p| p.id == playlist_id)
+        else {
             return;
         };
-        if pl.tracks.iter().any(|t| Self::same_local_playlist_track(t, &track)) {
+        if pl
+            .tracks
+            .iter()
+            .any(|t| Self::same_local_playlist_track(t, &track))
+        {
             let title = pl.title.clone();
             self.push_toast(format!("Трек уже есть в локальном плейлисте «{title}»"));
             return;
@@ -2257,7 +2465,11 @@ impl DataHub {
         pl.tracks.push(track);
         pl.touch();
         let title = pl.title.clone();
-        if let Err(err) = self.api.storage().save_local_playlists(&self.local_playlists) {
+        if let Err(err) = self
+            .api
+            .storage()
+            .save_local_playlists(&self.local_playlists)
+        {
             self.local_playlists = prev;
             self.push_toast(format!("Не удалось сохранить локальный плейлист: {err:#}"));
             return;
@@ -2272,12 +2484,20 @@ impl DataHub {
             return;
         }
         let prev = self.local_playlists.clone();
-        let Some(pl) = self.local_playlists.iter_mut().find(|p| p.id == playlist_id) else {
+        let Some(pl) = self
+            .local_playlists
+            .iter_mut()
+            .find(|p| p.id == playlist_id)
+        else {
             return;
         };
         pl.tracks.retain(|t| t.id != track_id);
         pl.touch();
-        if let Err(err) = self.api.storage().save_local_playlists(&self.local_playlists) {
+        if let Err(err) = self
+            .api
+            .storage()
+            .save_local_playlists(&self.local_playlists)
+        {
             self.local_playlists = prev;
             self.push_toast(format!("Ошибка сохранения локального плейлиста: {err:#}"));
         }
@@ -2290,7 +2510,11 @@ impl DataHub {
         }
         let prev = self.local_playlists.clone();
         self.local_playlists.retain(|p| p.id != playlist_id);
-        if let Err(err) = self.api.storage().save_local_playlists(&self.local_playlists) {
+        if let Err(err) = self
+            .api
+            .storage()
+            .save_local_playlists(&self.local_playlists)
+        {
             self.local_playlists = prev;
             self.push_toast(format!("Ошибка удаления локального плейлиста: {err:#}"));
             return;
@@ -2300,10 +2524,20 @@ impl DataHub {
 
     /// Явная синхронизация локального плейлиста в SoundCloud по кнопке пользователя.
     pub fn sync_local_playlist_to_soundcloud(&mut self, playlist_id: u64) {
-        let Some(pl) = self.local_playlists.iter().find(|p| p.id == playlist_id).cloned() else {
+        let Some(pl) = self
+            .local_playlists
+            .iter()
+            .find(|p| p.id == playlist_id)
+            .cloned()
+        else {
             return;
         };
-        let ids: Vec<u64> = pl.tracks.iter().filter(|t| t.id != 0 && !t.is_local()).map(|t| t.id).collect();
+        let ids: Vec<u64> = pl
+            .tracks
+            .iter()
+            .filter(|t| t.id != 0 && !t.is_local())
+            .map(|t| t.id)
+            .collect();
         self.create_playlist_with_tracks(pl.title, ids, false);
     }
 
@@ -2324,17 +2558,54 @@ impl DataHub {
         self.load_home();
         self.load_stream();
         self.load_likes();
+        self.load_like_ids();
         self.load_playlists();
     }
 
+    /// Hydrates up to 2,000 liked track IDs from `/me/track_likes/ids` so hearts are accurate everywhere.
+    pub fn load_like_ids(&mut self) {
+        let Some(prof) = self.api.current_profile() else {
+            return;
+        };
+        if self.loading_like_ids || prof.id == 0 {
+            return;
+        }
+        self.loading_like_ids = true;
+        let api = self.api.clone();
+        let inbox = self.inbox.clone();
+        let uid = prof.id;
+        self.rt.spawn(async move {
+            match api.get_my_track_like_ids(uid).await {
+                Ok(Some((ids, complete))) => {
+                    inbox.send(AsyncMessage::LikeIdsHydrated(uid, ids, complete));
+                }
+                _ => {
+                    inbox.send(AsyncMessage::LikeIdsHydrated(uid, HashSet::new(), false));
+                }
+            }
+        });
+    }
+
     pub fn home_playlist_key(playlist: &Playlist) -> String {
-        playlist.urn.clone().unwrap_or_else(|| format!("playlist:{}", playlist.id))
+        playlist
+            .urn
+            .clone()
+            .unwrap_or_else(|| format!("playlist:{}", playlist.id))
     }
 
     pub fn request_home_playlist_details(&mut self, playlist: &Playlist) {
-        let local_art = playlist.artwork_url.as_deref().is_some_and(|url| !url.is_empty())
-            || playlist.tracks.iter().any(|t| t.artwork_url.as_deref().is_some_and(|url| !url.is_empty()));
-        if self.loading_home || self.home_playlist_pending >= 3 || (local_art && playlist.track_count > 0) {
+        let local_art = playlist
+            .artwork_url
+            .as_deref()
+            .is_some_and(|url| !url.is_empty())
+            || playlist
+                .tracks
+                .iter()
+                .any(|t| t.artwork_url.as_deref().is_some_and(|url| !url.is_empty()));
+        if self.loading_home
+            || self.home_playlist_pending >= 3
+            || (local_art && playlist.track_count > 0)
+        {
             return;
         }
         let key = Self::home_playlist_key(playlist);
@@ -2367,14 +2638,20 @@ impl DataHub {
     }
 
     pub fn load_archive(&mut self) {
-        if self.archive_loading { return; }
-        let Some(profile) = self.api.current_profile() else { return };
+        if self.archive_loading {
+            return;
+        }
+        let Some(profile) = self.api.current_profile() else {
+            return;
+        };
         let api = self.api.clone();
         let inbox = self.inbox.clone();
         self.archive_loading = true;
         self.rt.spawn(async move {
-            let result = api.personal_reposts(profile.id).await.map_err(|_| "SoundCloud не вернул архив репостов. Проверь подключение и вход.".to_owned());
-            inbox.send(AsyncMessage::RepostArchive(profile.id,result));
+            let result = api.personal_reposts(profile.id).await.map_err(|_| {
+                "SoundCloud не вернул архив репостов. Проверь подключение и вход.".to_owned()
+            });
+            inbox.send(AsyncMessage::RepostArchive(profile.id, result));
         });
     }
 
@@ -2414,9 +2691,15 @@ impl DataHub {
     }
 
     pub fn tick_play_all(&mut self, audio: &Arc<rc_audio::AudioEngine>) {
-        let Some((generation, query, sort)) = &self.play_all_pending else { return };
-        if *generation != audio.radio_generation() || *query != self.likes_filter_query
-            || *sort != self.likes_sort || self.page != NavPage::Library || self.library_tab != LibraryTab::Likes {
+        let Some((generation, query, sort)) = &self.play_all_pending else {
+            return;
+        };
+        if *generation != audio.radio_generation()
+            || *query != self.likes_filter_query
+            || *sort != self.likes_sort
+            || self.page != NavPage::Library
+            || self.library_tab != LibraryTab::Likes
+        {
             self.play_all_pending = None;
         } else if !self.loading_likes {
             if self.likes_next_href.is_some() {
@@ -2484,9 +2767,14 @@ impl DataHub {
         let generation = api.session_generation();
         self.rt.spawn(async move {
             let mut res = api.get_my_playlists(30).await;
-            if res.as_ref().is_err_and(|e| e.to_string().to_lowercase().contains("timeout")) {
+            if res
+                .as_ref()
+                .is_err_and(|e| e.to_string().to_lowercase().contains("timeout"))
+            {
                 tokio::time::sleep(std::time::Duration::from_secs(1)).await;
-                if generation == api.session_generation() { res = api.get_my_playlists(30).await; }
+                if generation == api.session_generation() {
+                    res = api.get_my_playlists(30).await;
+                }
             }
             let res = res.map_err(|e| e.to_string());
             inbox.send(AsyncMessage::PlaylistsLoaded(generation, res));
@@ -2532,7 +2820,10 @@ impl DataHub {
                     let mb = size_bytes as f64 / (1024.0 * 1024.0);
                     self.push_toast(format!(
                         "{} ({:.1} MB)",
-                        loc("Removed offline track, freed", "Трек удалён из оффлайна, освобождено"),
+                        loc(
+                            "Removed offline track, freed",
+                            "Трек удалён из оффлайна, освобождено"
+                        ),
                         mb
                     ));
                 } else {
@@ -2594,7 +2885,9 @@ impl DataHub {
         self.live_search_loading = true;
         let api = self.api.clone();
         let inbox = self.inbox.clone();
-        if let Some(task) = self.live_search_task.take() { task.abort(); }
+        if let Some(task) = self.live_search_task.take() {
+            task.abort();
+        }
         self.live_search_task = Some(self.rt.spawn(async move {
             let res = api.search(&q, 7).await.map_err(|e| e.to_string());
             inbox.send(AsyncMessage::LiveSearchLoaded(seq, q, res));
@@ -2693,8 +2986,13 @@ impl DataHub {
         if target == NavPage::Friends && self.social.followings.is_empty() && !self.loading_social {
             self.load_social();
         }
-        if target == NavPage::Reels && !self.loading_reels
-            && (self.reels_tracks.is_empty() || self.reels_updated_at.is_some_and(|t| t.elapsed().as_secs() >= 900)) {
+        if target == NavPage::Reels
+            && !self.loading_reels
+            && (self.reels_tracks.is_empty()
+                || self
+                    .reels_updated_at
+                    .is_some_and(|t| t.elapsed().as_secs() >= 900))
+        {
             self.load_reels(false);
         }
     }
@@ -2848,11 +3146,19 @@ impl DataHub {
         if self.loading_reels {
             return;
         }
-        if self.reels_retry.is_some_and(|at| Instant::now() < at) { return; }
+        if self.reels_retry.is_some_and(|at| Instant::now() < at) {
+            return;
+        }
         self.loading_reels = true;
         let round = self.reels_round;
         self.reels_round = round.wrapping_add(1);
-        let mut seeds: Vec<u64> = self.reels_tracks.iter().rev().take(24).map(|t| t.id).collect();
+        let mut seeds: Vec<u64> = self
+            .reels_tracks
+            .iter()
+            .rev()
+            .take(24)
+            .map(|t| t.id)
+            .collect();
         seeds.extend(self.likes.iter().take(80).map(|t| t.id));
         let mut exclude: HashSet<u64> = self.reels_tracks.iter().map(|t| t.id).collect();
         exclude.extend(self.reels_recent.iter().copied());
@@ -2860,19 +3166,31 @@ impl DataHub {
         let api = self.api.clone();
         let inbox = self.inbox.clone();
         self.rt.spawn(async move {
-            seeds.extend(api.storage().list_play_history().into_iter().take(40).map(|r| r.track_id));
+            seeds.extend(
+                api.storage()
+                    .list_play_history()
+                    .into_iter()
+                    .take(40)
+                    .map(|r| r.track_id),
+            );
             let mut ids = HashSet::new();
-            seeds.retain(|id| *id != 0 && *id < (1u64<<63) && ids.insert(*id));
-            let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
-                .unwrap_or_default().as_nanos() as u64 ^ round as u64;
+            seeds.retain(|id| *id != 0 && *id < (1u64 << 63) && ids.insert(*id));
+            let nonce = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos() as u64
+                ^ round as u64;
             use std::hash::{BuildHasher, RandomState};
             let random = RandomState::new();
-            seeds.sort_by_cached_key(|id| random.hash_one((nonce,*id)));
-            let res = api.get_discovery_reels(&seeds, &exclude, 20).await
+            seeds.sort_by_cached_key(|id| random.hash_one((nonce, *id)));
+            let res = api
+                .get_discovery_reels(&seeds, &exclude, 20)
+                .await
                 .map(|mut tracks| {
-                    tracks.sort_by_cached_key(|t| random.hash_one((t.id,nonce)));
+                    tracks.sort_by_cached_key(|t| random.hash_one((t.id, nonce)));
                     tracks
-                }).map_err(|e| e.to_string());
+                })
+                .map_err(|e| e.to_string());
             inbox.send(AsyncMessage::ReelsLoaded(append, res));
         });
     }
@@ -2903,9 +3221,14 @@ impl DataHub {
                 .set_follow_user(account.id, user_id, now_follow)
                 .await
                 .map_err(|e| {
-                    if e.downcast_ref::<rc_core::api::SecurityChallenge>().is_some() {
+                    if e.downcast_ref::<rc_core::ApiError>()
+                        .is_some_and(rc_core::ApiError::is_security_challenge)
+                    {
                         inbox.send(AsyncMessage::SecurityChallenge(ChallengeAction::Follow {
-                            account_id: account.id, user_id, username, desired: now_follow,
+                            account_id: account.id,
+                            user_id,
+                            username,
+                            desired: now_follow,
                         }));
                         return CHALLENGE_ERR_SENTINEL.to_string();
                     }
@@ -2947,7 +3270,9 @@ impl DataHub {
                 .set_track_repost(account.id, tid, now_rep)
                 .await
                 .map_err(|e| {
-                    if e.downcast_ref::<rc_core::api::SecurityChallenge>().is_some() {
+                    if e.downcast_ref::<rc_core::ApiError>()
+                        .is_some_and(rc_core::ApiError::is_security_challenge)
+                    {
                         inbox.send(AsyncMessage::SecurityChallenge(ChallengeAction::Repost {
                             account_id: account.id,
                             track: Box::new(track_clone),
@@ -2979,7 +3304,8 @@ impl DataHub {
                 .post_track_comment(track_id, &clean, timestamp_ms)
                 .await
                 .map_err(|e| {
-                    if e.downcast_ref::<rc_core::api::SecurityChallenge>().is_some()
+                    if e.downcast_ref::<rc_core::ApiError>()
+                        .is_some_and(rc_core::ApiError::is_security_challenge)
                         && let Some(account_id) = account_id
                     {
                         inbox.send(AsyncMessage::SecurityChallenge(ChallengeAction::Comment {
@@ -3016,11 +3342,15 @@ impl DataHub {
                 .create_playlist(&clean, &track_ids, public)
                 .await
                 .map_err(|e| {
-                    if e.downcast_ref::<rc_core::api::SecurityChallenge>().is_some()
+                    if e.downcast_ref::<rc_core::ApiError>()
+                        .is_some_and(rc_core::ApiError::is_security_challenge)
                         && let Some(account_id) = account_id
                     {
                         inbox.send(AsyncMessage::SecurityChallenge(ChallengeAction::Playlist {
-                            account_id, title: clean.clone(), tracks: track_ids.clone(), public,
+                            account_id,
+                            title: clean.clone(),
+                            tracks: track_ids.clone(),
+                            public,
                         }));
                         return CHALLENGE_ERR_SENTINEL.to_string();
                     }
@@ -3042,7 +3372,8 @@ impl DataHub {
                 .edit_playlist_track(playlist_id, track_id, true)
                 .await
                 .map_err(|e| {
-                    if e.downcast_ref::<rc_core::api::SecurityChallenge>().is_some()
+                    if e.downcast_ref::<rc_core::ApiError>()
+                        .is_some_and(rc_core::ApiError::is_security_challenge)
                         && let Some(account_id) = account_id
                     {
                         inbox.send(AsyncMessage::SecurityChallenge(
@@ -3076,7 +3407,8 @@ impl DataHub {
                 .edit_playlist_track(playlist_id, track_id, false)
                 .await
                 .map_err(|e| {
-                    if e.downcast_ref::<rc_core::api::SecurityChallenge>().is_some()
+                    if e.downcast_ref::<rc_core::ApiError>()
+                        .is_some_and(rc_core::ApiError::is_security_challenge)
                         && let Some(account_id) = account_id
                     {
                         inbox.send(AsyncMessage::SecurityChallenge(
@@ -3106,23 +3438,21 @@ impl DataHub {
         let inbox = self.inbox.clone();
         let account_id = api.current_profile().map(|p| p.id);
         self.rt.spawn(async move {
-            let res = api
-                .delete_playlist(playlist_id)
-                .await
-                .map_err(|e| {
-                    if e.downcast_ref::<rc_core::api::SecurityChallenge>().is_some()
-                        && let Some(account_id) = account_id
-                    {
-                        inbox.send(AsyncMessage::SecurityChallenge(
-                            ChallengeAction::DeletePlaylist {
-                                account_id,
-                                playlist_id,
-                            },
-                        ));
-                        return CHALLENGE_ERR_SENTINEL.to_string();
-                    }
-                    e.to_string()
-                });
+            let res = api.delete_playlist(playlist_id).await.map_err(|e| {
+                if e.downcast_ref::<rc_core::ApiError>()
+                    .is_some_and(rc_core::ApiError::is_security_challenge)
+                    && let Some(account_id) = account_id
+                {
+                    inbox.send(AsyncMessage::SecurityChallenge(
+                        ChallengeAction::DeletePlaylist {
+                            account_id,
+                            playlist_id,
+                        },
+                    ));
+                    return CHALLENGE_ERR_SENTINEL.to_string();
+                }
+                e.to_string()
+            });
             inbox.send(AsyncMessage::PlaylistDeleted(playlist_id, res));
         });
     }
@@ -3248,8 +3578,11 @@ impl DataHub {
                 }
                 Ok(_) => {
                     inbox.send(AsyncMessage::Toast(
-                        loc("No related tracks found for radio", "Похожие треки для радио не найдены")
-                            .to_string(),
+                        loc(
+                            "No related tracks found for radio",
+                            "Похожие треки для радио не найдены",
+                        )
+                        .to_string(),
                     ));
                 }
                 Err(e) => {
@@ -3330,68 +3663,89 @@ impl DataHub {
         self.fetch_playlist_for_current_epoch(playlist_id, urn);
     }
 
-    pub fn open_challenge_browser(&self) {
-        let link = match self.security_challenge.as_ref() {
-            Some(ChallengeAction::Like { track, .. } | ChallengeAction::Repost { track, .. }) => track.permalink_url.clone(),
-            _ => None,
-        }.filter(|url| url.starts_with("https://soundcloud.com/") && rc_core::ipc::is_soundcloud_url(url))
-         .unwrap_or_else(|| "https://soundcloud.com/".into());
-        let inbox = self.inbox.clone();
-        self.rt.spawn_blocking(move || {
-            if !rc_core::auth::open_in_default_browser(&link) {
-                inbox.send(AsyncMessage::ChallengeBrowserFailed);
+    pub fn challenge_window_open(&self) -> bool {
+        self.challenge_task.is_some()
+    }
+
+    /// Opens the app's own PAC-bridged SoundCloud window where DataDome verification or
+    /// the refused action is completed without bypassing the anti-block bridge.
+    pub fn open_challenge_window(&mut self) {
+        if self.challenge_window_open() {
+            return;
+        }
+        let Some(action) = self.security_challenge.take() else {
+            return;
+        };
+        let link = match &action {
+            ChallengeAction::Like { track, .. } | ChallengeAction::Repost { track, .. } => {
+                track.permalink_url.clone()
             }
+            _ => None,
+        }
+        .filter(|url| {
+            url.starts_with("https://soundcloud.com/") && rc_core::ipc::is_soundcloud_url(url)
+        })
+        .unwrap_or_else(|| "https://soundcloud.com/".into());
+        let like_target = match &action {
+            ChallengeAction::Like { track, desired, .. } => Some((track.id, *desired)),
+            _ => None,
+        };
+        let api = self.api.clone();
+        let epoch = self.inbox_epoch;
+        let inbox = self.inbox.clone();
+        let task = self.rt.spawn(async move {
+            let result = match like_target {
+                Some((track_id, desired)) => api
+                    .run_like_challenge_window(&link, track_id, desired)
+                    .await
+                    .map_err(|e| format!("{e:#}")),
+                None => api
+                    .run_challenge_window(&link)
+                    .await
+                    .map_err(|e| format!("{e:#}")),
+            };
+            inbox.send(AsyncMessage::ChallengeWindowClosed(epoch, action, result));
+        });
+        self.challenge_task = Some(task.abort_handle());
+    }
+
+    pub fn check_challenged_like(&mut self) {
+        let Some(ChallengeAction::Like {
+            account_id,
+            track,
+            desired,
+            ..
+        }) = self.security_challenge.clone()
+        else {
+            return;
+        };
+        if !self.social_pending.insert((SocialKind::Like, track.id)) {
+            return;
+        }
+        let api = self.api.clone();
+        let inbox = self.inbox.clone();
+        self.rt.spawn(async move {
+            let result = api.confirm_track_like(account_id, track.id, desired).await
+                .map_err(|error| error.to_string());
+            inbox.send(AsyncMessage::LikeChecked(account_id, track, desired, result));
         });
     }
 
-    pub fn retry_security_challenge(&mut self) {
-        let Some(action) = self.security_challenge.take() else { return };
-        let account_id = match &action {
-            ChallengeAction::Like { account_id, .. }
-            | ChallengeAction::Follow { account_id, .. }
-            | ChallengeAction::Repost { account_id, .. }
-            | ChallengeAction::Comment { account_id, .. }
-            | ChallengeAction::Playlist { account_id, .. }
-            | ChallengeAction::EditPlaylist { account_id, .. }
-            | ChallengeAction::DeletePlaylist { account_id, .. } => *account_id,
-        };
-        if self.api.current_profile().map(|p| p.id) != Some(account_id) {
-            self.push_toast("Аккаунт изменился. Повтори действие вручную.");
-            return;
+    pub fn cancel_challenge_window(&mut self) {
+        if let Some(task) = self.challenge_task.take() {
+            task.abort();
         }
-        match action {
-            ChallengeAction::Like { track, desired, .. } => {
-                if self.liked_ids.contains(&track.id) != desired {
-                    self.toggle_like(&track);
-                }
-            }
-            ChallengeAction::Follow { user_id, username, desired, .. } => {
-                if self.followed_ids.contains(&user_id) != desired {
-                    self.toggle_follow(user_id, &username);
-                }
-            }
-            ChallengeAction::Repost { track, desired, .. } => {
-                if self.reposted_ids.contains(&track.id) != desired {
-                    self.toggle_repost(&track);
-                }
-            }
-            ChallengeAction::Comment { track_id, body, timestamp_ms, .. } => {
-                self.post_comment(track_id, body, timestamp_ms);
-            }
-            ChallengeAction::Playlist { title, tracks, public, .. } => {
-                self.create_playlist_with_tracks(title, tracks, public);
-            }
-            ChallengeAction::EditPlaylist { playlist_id, track_id, add, .. } => {
-                if add {
-                    self.add_track_to_playlist(playlist_id, track_id);
-                } else {
-                    self.remove_track_from_playlist(playlist_id, track_id);
-                }
-            }
-            ChallengeAction::DeletePlaylist { playlist_id, .. } => {
-                self.delete_playlist_by_id(playlist_id);
-            }
+    }
+
+    fn apply_confirmed_like(&mut self, track: &Track, desired: bool) {
+        self.last_failed_like = None;
+        self.set_social_ui(SocialKind::Like, track.id, desired);
+        if !desired {
+            self.likes.retain(|t| t.id != track.id);
+        } else if !self.likes.iter().any(|t| t.id == track.id) {
+            self.likes.insert(0, track.clone());
         }
+        self.likes_revision = self.likes_revision.wrapping_add(1);
     }
 
     pub fn is_like_pending(&self, track_id: u64) -> bool {
@@ -3409,10 +3763,18 @@ impl DataHub {
     }
 
     pub fn toggle_like(&mut self, track: &Track) {
-        if track.is_local() {
+        if track.is_local() || track.id == 0 {
+            self.push_toast(loc(
+                "Only SoundCloud tracks can be liked",
+                "Лайк доступен только для треков SoundCloud",
+            ));
             return;
         }
         let Some(prof) = self.api.current_profile() else {
+            self.push_toast(loc(
+                "Sign in to SoundCloud to like tracks",
+                "Войдите в аккаунт SoundCloud, чтобы ставить лайки",
+            ));
             return;
         };
         let kind = SocialKind::Like;
@@ -3443,15 +3805,67 @@ impl DataHub {
         let inbox = self.inbox.clone();
         self.rt.spawn(async move {
             let result = api
-                .set_track_like(prof.id, tid, now_liked)
+                .set_track_like_with_url(
+                    prof.id,
+                    tid,
+                    now_liked,
+                    track.permalink_url.as_deref(),
+                )
                 .await
                 .map_err(|e| {
-                    if e.downcast_ref::<rc_core::api::SecurityChallenge>().is_some() {
-                        inbox.send(AsyncMessage::SecurityChallenge(ChallengeAction::Like {
-                            account_id: prof.id, track: Box::new(track), desired: now_liked,
-                        }));
-                        return CHALLENGE_ERR_SENTINEL.to_string();
+                    if let Some(api_err) = e.downcast_ref::<rc_core::ApiError>() {
+                        match api_err {
+                            rc_core::ApiError::SecurityChallenge { .. } => {
+                                let reason =
+                                    "DataDome запросил проверку безопасности (HTTP 403)".to_string();
+                                tracing::warn!(
+                                    track_id = tid,
+                                    desired = now_liked,
+                                    "Like rejected by DataDome security challenge (HTTP 403)"
+                                );
+                                inbox.send(AsyncMessage::SecurityChallenge(ChallengeAction::Like {
+                                    account_id: prof.id,
+                                    track: Box::new(track),
+                                    desired: now_liked,
+                                    is_datadome: true,
+                                    reason,
+                                }));
+                                return CHALLENGE_ERR_SENTINEL.to_string();
+                            }
+                            rc_core::ApiError::Forbidden { detail, .. } => {
+                                let reason = if detail.is_empty() {
+                                    "HTTP 403 Forbidden".to_string()
+                                } else {
+                                    format!(
+                                        "HTTP 403 Forbidden: {}",
+                                        rc_ui_core::perf::sanitize_diagnostic_text(detail)
+                                    )
+                                };
+                                tracing::warn!(
+                                    track_id = tid,
+                                    desired = now_liked,
+                                    reason = %reason,
+                                    "Like rejected with HTTP 403 Forbidden"
+                                );
+                                inbox.send(AsyncMessage::SecurityChallenge(ChallengeAction::Like {
+                                    account_id: prof.id,
+                                    track: Box::new(track),
+                                    desired: now_liked,
+                                    is_datadome: false,
+                                    reason,
+                                }));
+                                return CHALLENGE_ERR_SENTINEL.to_string();
+                            }
+                            _ => {}
+                        }
                     }
+                    let safe_err = rc_ui_core::perf::sanitize_diagnostic_text(&format!("{e}"));
+                    tracing::warn!(
+                        track_id = tid,
+                        desired = now_liked,
+                        error = %safe_err,
+                        "Like mutation failed"
+                    );
                     format!("Ошибка синхронизации лайка: {e}")
                 });
             inbox.send(AsyncMessage::SocialUpdated(
@@ -3510,29 +3924,36 @@ impl DataHub {
     }
 
     pub fn ensure_lyrics_for_track(&mut self, track: &Track, force_refresh: bool) {
-        if !force_refresh && self.lyrics_track_id == track.id && (self.lyrics_loading || self.current_lyrics.is_some()) {
+        if !force_refresh
+            && self.lyrics_track_id == track.id
+            && (self.lyrics_loading || self.current_lyrics.is_some())
+        {
             return;
         }
         let switched = self.lyrics_track_id != track.id;
-        self.cancel_whisper();
-        self.lyrics_whisper_error = None;
         self.lyrics_track_id = track.id;
         self.lyrics_fetch_id = self.lyrics_fetch_id.wrapping_add(1);
         let request = self.lyrics_fetch_id;
-        let (lyrics_tx, lyrics_rx) = tokio::sync::watch::channel(None);
-        self.lyrics_fetch = lyrics_rx;
-        self.lyrics_whisper_attempted = false;
         self.lyrics_loading = true;
         if force_refresh || switched {
             self.current_lyrics = None;
         }
         let storage = self.api.storage();
+        if let Some(Some(mut lyrics)) = storage.get_json::<Option<rc_core::TrackLyrics>>(
+            &format!("lyrics_manual_{}", track.id),
+        ) {
+            if let Some(offset) = storage.get_json::<f64>(&lyrics_version_offset_key(&lyrics)) {
+                lyrics.offset_secs = offset.clamp(-30.0, 30.0);
+            }
+            self.use_manual_lyrics(lyrics);
+            return;
+        }
         if !force_refresh
-            && let Some(lyrics) = storage.get_json::<rc_core::TrackLyrics>(&format!("lyrics_alignment_v1_{}", track.id))
+            && let Some(lyrics) = storage
+                .get_json::<rc_core::TrackLyrics>(&format!("lyrics_alignment_v1_{}", track.id))
             && lyrics.alignment_revision > 0
         {
             self.lyrics_loading = false;
-            self.lyrics_whisper_attempted = true;
             self.current_lyrics = Some(lyrics);
             self.lyrics_revision = self.lyrics_revision.wrapping_add(1);
             return;
@@ -3549,65 +3970,51 @@ impl DataHub {
                 force_refresh,
             )
             .await;
-            lyrics_tx.send_replace(Some(tl.clone()));
             inbox.send(AsyncMessage::LyricsLoaded(trk.id, request, tl));
         });
     }
 
-    pub fn tick_automatic_lyrics(
-        &mut self,
-        track: Option<&Track>,
-        audio: &Arc<rc_audio::AudioEngine>,
-    ) {
-        let Some(track) = track else {
-            if self.lyrics_whisper_running {
-                self.cancel_whisper();
-            }
-            self.lyrics_whisper_attempted = false;
-            return;
-        };
-        self.ensure_lyrics_for_track(track, false);
-        #[cfg(feature = "local-asr")]
-        if !self.lyrics_whisper_attempted {
-            let ready = self.current_lyrics.as_ref().is_some_and(|l| l.alignment_revision > 0);
-            self.lyrics_whisper_attempted = true;
-            if !ready {
-                self.generate_local_whisper_lyrics(track.clone(), audio);
-            }
+    pub fn tick_automatic_lyrics(&mut self, track: Option<&Track>) {
+        if let Some(track) = track {
+            self.ensure_lyrics_for_track(track, false);
         }
-        #[cfg(not(feature = "local-asr"))]
-        let _ = audio;
     }
 
-    pub fn cancel_whisper(&mut self) {
-        self.lyrics_whisper_job = self.lyrics_whisper_job.wrapping_add(1);
-        if let Some(cancel) = self.lyrics_whisper_cancel.take() {
-            cancel.store(true, std::sync::atomic::Ordering::Relaxed);
-        }
-        self.lyrics_whisper_running = false;
-        *self.lyrics_whisper_progress.lock() = None;
+    pub fn save_manual_lyrics(&mut self, lyrics: rc_core::TrackLyrics) -> anyhow::Result<()> {
+        self.api.storage().set_json(&format!("lyrics_manual_{}", lyrics.track_id), &lyrics)?;
+        self.use_manual_lyrics(lyrics);
+        Ok(())
+    }
+
+    fn use_manual_lyrics(&mut self, lyrics: rc_core::TrackLyrics) {
+        self.lyrics_fetch_id = self.lyrics_fetch_id.wrapping_add(1);
+        self.lyrics_loading = false;
+        self.lyrics_track_id = lyrics.track_id;
+        self.current_lyrics = Some(lyrics);
+        self.lyrics_revision = self.lyrics_revision.wrapping_add(1);
     }
 
     pub fn set_lyrics_offset(&mut self, seconds: f64) {
         if let Some(tl) = self.current_lyrics.as_mut() {
             let storage = self.api.storage();
-            tl.offset_secs = seconds.clamp(-30.0,30.0);
+            tl.offset_secs = seconds.clamp(-30.0, 30.0);
             let result = storage.set_json(&lyrics_version_offset_key(tl), &tl.offset_secs);
-            rc_core::save_lyrics_offset(&storage,tl);
+            rc_core::save_lyrics_offset(&storage, tl);
             self.lyrics_revision = self.lyrics_revision.wrapping_add(1);
-            if result.is_err() { self.push_toast("Не удалось сохранить сдвиг текста"); }
+            if result.is_err() {
+                self.push_toast("Не удалось сохранить сдвиг текста");
+            }
         }
     }
 
     pub fn select_lyrics_alternative(&mut self, idx: usize) {
-        if self.lyrics_whisper_running {
-            self.cancel_whisper();
-        }
         if let Some(ref mut tl) = self.current_lyrics {
             let storage = self.api.storage();
             let _ = storage.set_json(&lyrics_version_offset_key(tl), &tl.offset_secs);
             if tl.apply_alternative(idx) {
-                tl.offset_secs = storage.get_json::<f64>(&lyrics_version_offset_key(tl)).unwrap_or(0.0);
+                tl.offset_secs = storage
+                    .get_json::<f64>(&lyrics_version_offset_key(tl))
+                    .unwrap_or(0.0);
                 rc_core::save_lyrics_offset(&storage, tl);
                 let _ = storage.set_json(&format!("lyrics_v2_{}", tl.track_id), tl);
                 self.lyrics_revision = self.lyrics_revision.wrapping_add(1);
@@ -3615,180 +4022,7 @@ impl DataHub {
         }
     }
 
-    pub fn generate_local_whisper_lyrics(
-        &mut self,
-        track: Track,
-        audio: &Arc<rc_audio::AudioEngine>,
-    ) {
-        #[cfg(not(feature = "local-asr"))]
-        {
-            let _ = (track, audio);
-            self.push_toast(loc(
-                "Local Whisper ASR feature is disabled in this build",
-                "Локальный Whisper ASR отключён в этой сборке",
-            ));
-            return;
-        }
-        #[cfg(feature = "local-asr")]
-        {
-            if self.lyrics_whisper_running {
-                return;
-            }
-            let tid = track.id;
-            let audio = audio.clone();
-            self.lyrics_whisper_job = self.lyrics_whisper_job.wrapping_add(1);
-            let job = self.lyrics_whisper_job;
-            self.lyrics_whisper_attempted = true;
-            self.lyrics_whisper_running = true;
-            self.lyrics_whisper_error = None;
-            let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
-            self.lyrics_whisper_cancel = Some(cancel.clone());
-            let progress_slot = Arc::new(parking_lot::Mutex::new(None));
-            self.lyrics_whisper_progress = progress_slot.clone();
-            let repaint_ctx = self.repaint_ctx.clone();
-            let waiting_progress = progress_slot.clone();
-            let assets = parking_lot::Mutex::new([(0, 0), (0, 0)]);
-            let set_progress = Arc::new(move |stage: rc_asr::AsrStage| {
-                let ui_prog = match stage {
-                    rc_asr::AsrStage::DownloadingEngine { done, total }
-                    | rc_asr::AsrStage::DownloadingModel { done, total } => {
-                        let mut assets = assets.lock();
-                        let index = usize::from(matches!(stage, rc_asr::AsrStage::DownloadingModel { .. }));
-                        assets[index] = (done, total);
-                        let done = assets[0].0 + assets[1].0;
-                        let total = assets[0].1 + assets[1].1;
-                        let mib = done as f64 / (1024.0 * 1024.0);
-                        let label = loc("Downloading Whisper", "Скачивание Whisper");
-                        WhisperUiProgress {
-                            label: format!("{label} · {mib:.1} MiB"),
-                            fraction: (total > 0).then(|| (done as f32 / total as f32).clamp(0.0, 1.0)),
-                        }
-                    }
-                    rc_asr::AsrStage::Extracting => WhisperUiProgress {
-                        label: loc("Extracting Whisper engine...", "Распаковка движка Whisper...").to_string(),
-                        fraction: None,
-                    },
-                    rc_asr::AsrStage::Transcribing { percent } => WhisperUiProgress {
-                        label: format!(
-                            "{} ({percent}%)",
-                            loc("Recognizing vocals locally", "Распознавание вокала локально")
-                        ),
-                        fraction: Some(percent as f32 / 100.0),
-                    },
-                    rc_asr::AsrStage::Aligning => WhisperUiProgress {
-                        label: loc("Aligning lyrics & word timestamps...", "Привязка текста и пословных таймкодов...").to_string(),
-                        fraction: Some(0.98),
-                    },
-                };
-                *progress_slot.lock() = Some(ui_prog);
-                if let Some(ctx) = repaint_ctx.read().as_ref() {
-                    ctx.request_repaint_after(std::time::Duration::from_millis(80));
-                }
-            });
-            *self.lyrics_whisper_progress.lock() = Some(WhisperUiProgress {
-                label: loc("Preparing Whisper...", "Подготовка Whisper...").to_string(),
-                fraction: None,
-            });
 
-            let model = match self.prefs.whisper_model {
-                WhisperModelPref::Base => rc_asr::AsrModel::Base,
-                WhisperModelPref::Small => rc_asr::AsrModel::Small,
-            };
-            let existing = self.current_lyrics.clone();
-            let mut lyrics_fetch = self.lyrics_fetch.clone();
-            let net = self.api.net();
-            let storage = self.api.storage();
-            let inbox = self.inbox.clone();
-
-            self.rt.spawn(async move {
-                struct PanicGuard {
-                    inbox: UiChannelTx<AsyncMessage>,
-                    tid: u64,
-                    job: u64,
-                    sent: bool,
-                }
-                impl Drop for PanicGuard {
-                    fn drop(&mut self) {
-                        if !self.sent {
-                            self.inbox.send(AsyncMessage::WhisperDone(
-                                self.tid,
-                                self.job,
-                                Err("Внутренний сбой задачи Whisper".to_string()),
-                            ));
-                        }
-                    }
-                }
-                let mut guard = PanicGuard {
-                    inbox: inbox.clone(),
-                    tid,
-                    job,
-                    sent: false,
-                };
-                let root = storage.paths().root.clone();
-                let prog_dl = set_progress.clone();
-                let paths = match rc_asr::ensure_engine_ready_with_progress(
-                    &net,
-                    &root,
-                    model,
-                    &cancel,
-                    move |st| prog_dl(st),
-                )
-                .await
-                {
-                    Ok(p) => p,
-                    Err(e) => {
-                        guard.sent = true;
-                        inbox.send(AsyncMessage::WhisperDone(tid, job, Err(format!("{e:#}"))));
-                        return;
-                    }
-                };
-                let progress = &set_progress;
-                *waiting_progress.lock() = Some(WhisperUiProgress {
-                    label: loc("Waiting for audio", "Ожидание аудио").to_string(),
-                    fraction: None,
-                });
-                let lang_hint = None;
-                let result = async {
-                    let buffer = tokio::time::timeout(std::time::Duration::from_secs(180), async {
-                        loop {
-                            if cancel.load(std::sync::atomic::Ordering::Relaxed) {
-                                anyhow::bail!("Отменено");
-                            }
-                            if let Some(buffer) = audio.lyrics_audio_buffer(tid)? {
-                                break Ok(buffer);
-                            }
-                            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
-                        }
-                    })
-                    .await
-                    .map_err(|_| anyhow::anyhow!("Истекло время ожидания аудио"))??;
-                    let worker_cancel = cancel.clone();
-                    let worker_progress = set_progress.clone();
-                    let (voice, duration) = tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
-                        let (pcm, duration) = buffer.read_mono_16k_pcm()?;
-                        let voice = rc_asr::transcribe_full_track_native(
-                            &paths, &pcm, lang_hint, &worker_cancel, |stage| worker_progress(stage),
-                        )?;
-                        Ok((voice, duration))
-                    }).await??;
-                    anyhow::ensure!(!cancel.load(std::sync::atomic::Ordering::Relaxed), "Отменено");
-                    anyhow::ensure!(!voice.is_empty(), "Не удалось распознать вокал");
-                    progress(rc_asr::AsrStage::Aligning);
-                    let online = lyrics_fetch.borrow_and_update().clone();
-                    let mut fused = rc_asr::fuse_voice_with_lyrics(
-                        existing.or(online), tid, voice, duration, true,
-                    ).ok_or_else(|| anyhow::anyhow!("Не удалось привязать текст к вокалу"))?;
-                    fused.alignment_revision = 1;
-                    fused.time_scale = 1.0;
-                    Ok::<_, anyhow::Error>(fused)
-                }.await;
-
-                let out = result.map_err(|error| format!("{error:#}"));
-                guard.sent = true;
-                inbox.send(AsyncMessage::WhisperDone(tid, job, out));
-            });
-        }
-    }
 }
 
 #[cfg(test)]
@@ -3801,15 +4035,18 @@ mod net_config_and_local_playlist_tests {
             .enable_all()
             .build()
             .unwrap();
+        static STATE_TEST_SEQ: std::sync::atomic::AtomicU64 =
+            std::sync::atomic::AtomicU64::new(1);
+        let seq = STATE_TEST_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let tick = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
             .as_nanos();
         let root = std::env::temp_dir().join(format!(
-            "rustsound-state-test-{}-{tick}",
+            "rustsound-state-test-{}-{tick}-{seq}",
             std::process::id()
         ));
-        std::fs::create_dir(&root).unwrap();
+        std::fs::create_dir_all(&root).unwrap();
         let paths = rc_core::AppPaths {
             db_path: root.join("rustsound.db"),
             is_portable: true,
@@ -3835,23 +4072,35 @@ mod net_config_and_local_playlist_tests {
     #[test]
     fn partial_likes_keep_old_hearts_and_pages_deduplicate() {
         let (_rt, mut hub, _root) = make_test_hub();
-        let track = |id, title: &str| Track { id, title: title.into(), ..Default::default() };
-        hub.likes.push(track(2,"Артист"));
+        let track = |id, title: &str| Track {
+            id,
+            title: title.into(),
+            ..Default::default()
+        };
+        hub.likes.push(track(2, "Артист"));
         hub.liked_ids.insert(2);
-        hub.inbox.send(AsyncMessage::LikesLoaded(false, Ok(Paged {
-            items: vec![track(1,"First")], next_href: Some("page2".into())
-        })));
+        hub.inbox.send(AsyncMessage::LikesLoaded(
+            false,
+            Ok(Paged {
+                items: vec![track(1, "First")],
+                next_href: Some("page2".into()),
+            }),
+        ));
         hub.poll();
         assert!(hub.liked_ids.contains(&2));
-        hub.inbox.send(AsyncMessage::LikesLoaded(true, Ok(Paged {
-            items: vec![track(1,"First"),track(2,"Артист"),track(2,"Артист")], next_href: None
-        })));
+        hub.inbox.send(AsyncMessage::LikesLoaded(
+            true,
+            Ok(Paged {
+                items: vec![track(1, "First"), track(2, "Артист"), track(2, "Артист")],
+                next_href: None,
+            }),
+        ));
         hub.poll();
-        assert_eq!(hub.likes.len(),2);
+        assert_eq!(hub.likes.len(), 2);
         hub.likes_sort = TrackSortMode::Oldest;
-        assert_eq!(hub.filtered_likes_arc()[0].id,2);
+        assert_eq!(hub.filtered_likes_arc()[0].id, 2);
         hub.likes_filter_query = "АРТИСТ".into();
-        assert_eq!(hub.filtered_likes_arc().len(),1);
+        assert_eq!(hub.filtered_likes_arc().len(), 1);
     }
 
     #[test]
@@ -3914,7 +4163,10 @@ mod net_config_and_local_playlist_tests {
             Some("https://relay.example.com")
         );
         let reloaded: rc_net::NetConfig = hub.api.storage().get_json("net_config").unwrap();
-        assert_eq!(reloaded.upstream_proxy.as_deref(), Some("socks5://127.0.0.1:1080"));
+        assert_eq!(
+            reloaded.upstream_proxy.as_deref(),
+            Some("socks5://127.0.0.1:1080")
+        );
 
         // 5. Local offline playlist persists in SQLite across restarts & deduplicates honestly
         let t = Track {
@@ -3951,11 +4203,268 @@ mod net_config_and_local_playlist_tests {
             "logout mid-save must never freeze net_config_saving"
         );
 
+        // 7. toggle_like on local track or while signed out shows clear toast instead of silent no-op
+        hub.toasts.clear();
+        let local_track = Track {
+            id: 0,
+            title: "Local Track".to_string(),
+            local_path: Some("C:\\music\\song.mp3".to_string()),
+            ..Default::default()
+        };
+        hub.toggle_like(&local_track);
+        assert!(
+            !hub.toasts.is_empty(),
+            "liking a local track must show a toast instead of silently doing nothing"
+        );
+
+        hub.toasts.clear();
+        let sc_track = Track {
+            id: 12345,
+            title: "Cloud Song".to_string(),
+            ..Default::default()
+        };
+        hub.toggle_like(&sc_track);
+        assert!(
+            !hub.toasts.is_empty(),
+            "liking while signed out must show a sign-in toast instead of silently doing nothing"
+        );
+
+        drop(hub);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn like_ids_hydration_merges_and_reconciles() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let root = std::env::temp_dir().join(format!(
+            "rustsound-like-hydrate-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let paths = rc_core::AppPaths {
+            db_path: root.join("rustsound.db"),
+            is_portable: true,
+            artwork_cache: root.join("art"),
+            waveform_cache: root.join("wave"),
+            audio_cache: root.join("audio"),
+            downloads_dir: root.join("downloads"),
+            themes_dir: root.join("themes"),
+            root: root.clone(),
+        };
+        let storage = rc_core::Storage::open_at(paths).unwrap();
+        let prof = UserProfile {
+            id: 77,
+            username: "hydrator".into(),
+            ..Default::default()
+        };
+        storage
+            .save_browser_session("2-77-valid-token-value-12345", &prof, &[], None)
+            .unwrap();
+        let net = rc_net::NetClient::new(rc_net::NetConfig::default());
+        let api = rc_core::SoundCloudApi::new(net, storage);
+        let mut hub = DataHub::new(rt.handle().clone(), api);
+
+        hub.liked_ids = HashSet::from([10, 20, 30]);
+        hub.social_pending.insert((SocialKind::Like, 30));
+
+        // Partial hydration merges without removing old IDs.
+        hub.process_async_message(AsyncMessage::LikeIdsHydrated(
+            77,
+            HashSet::from([40, 50]),
+            false,
+        ));
+        assert!(hub.liked_ids.contains(&10));
+        assert!(hub.liked_ids.contains(&40));
+        assert!(hub.liked_ids.contains(&50));
+
+        // Complete hydration removes stale unliked IDs (10, 20) while keeping fresh (40, 60)
+        // AND preserving in-flight optimistic pending ID (30).
+        hub.process_async_message(AsyncMessage::LikeIdsHydrated(
+            77,
+            HashSet::from([40, 60]),
+            true,
+        ));
+        assert!(!hub.liked_ids.contains(&10));
+        assert!(!hub.liked_ids.contains(&20));
+        assert!(hub.liked_ids.contains(&30), "pending like must not be clobbered");
+        assert!(hub.liked_ids.contains(&40));
+        assert!(hub.liked_ids.contains(&60));
+
+        drop(hub);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn like_challenge_applied_updates_ui_and_clears_notice() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let root = std::env::temp_dir().join(format!(
+            "rustsound-like-challenge-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let paths = rc_core::AppPaths {
+            db_path: root.join("rustsound.db"),
+            is_portable: true,
+            artwork_cache: root.join("art"),
+            waveform_cache: root.join("wave"),
+            audio_cache: root.join("audio"),
+            downloads_dir: root.join("downloads"),
+            themes_dir: root.join("themes"),
+            root: root.clone(),
+        };
+        let storage = rc_core::Storage::open_at(paths).unwrap();
+        let prof = UserProfile {
+            id: 88,
+            username: "challenger".into(),
+            ..Default::default()
+        };
+        storage
+            .save_browser_session("2-88-valid-token-value-12345", &prof, &[], None)
+            .unwrap();
+        let net = rc_net::NetClient::new(rc_net::NetConfig::default());
+        let api = rc_core::SoundCloudApi::new(net, storage);
+        let mut hub = DataHub::new(rt.handle().clone(), api);
+
+        let track = Track {
+            id: 999,
+            title: "Test Track".into(),
+            permalink_url: Some("https://soundcloud.com/artist/test-track".into()),
+            ..Default::default()
+        };
+        let action = ChallengeAction::Like {
+            account_id: 88,
+            track: Box::new(track.clone()),
+            desired: true,
+            is_datadome: true,
+            reason: "DataDome запросил проверку безопасности (HTTP 403)".into(),
+        };
+        hub.security_challenge = Some(action.clone());
+        let dummy_task = rt.spawn(async {});
+        hub.challenge_task = Some(dummy_task.abort_handle());
+        let epoch = hub.inbox_epoch;
+
+        hub.process_async_message(AsyncMessage::ChallengeWindowClosed(
+            epoch,
+            action,
+            Ok(rc_core::ChallengeOutcome::Applied),
+        ));
+
+        assert!(hub.liked_ids.contains(&999), "track must be marked liked");
+        assert!(hub.likes.iter().any(|t| t.id == 999), "track must appear in likes list");
+        assert!(hub.security_challenge.is_none(), "security challenge notice must clear");
+        assert!(
+            hub.toasts.iter().any(|t| t.text.contains("Лайк поставлен")),
+            "must show confirmation toast"
+        );
+
+        drop(hub);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn like_alert_seq_increments_on_repeated_like_failures_and_resets_on_logout() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let root = std::env::temp_dir().join(format!(
+            "rustsound-like-alert-seq-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let paths = rc_core::AppPaths {
+            db_path: root.join("rustsound.db"),
+            is_portable: true,
+            artwork_cache: root.join("art"),
+            waveform_cache: root.join("wave"),
+            audio_cache: root.join("audio"),
+            downloads_dir: root.join("downloads"),
+            themes_dir: root.join("themes"),
+            root: root.clone(),
+        };
+        let storage = rc_core::Storage::open_at(paths).unwrap();
+        let prof = UserProfile {
+            id: 89,
+            username: "alerter".into(),
+            ..Default::default()
+        };
+        storage
+            .save_browser_session("2-89-valid-token-value-12345", &prof, &[], None)
+            .unwrap();
+        let net = rc_net::NetClient::new(rc_net::NetConfig::default());
+        let api = rc_core::SoundCloudApi::new(net, storage);
+        let mut hub = DataHub::new(rt.handle().clone(), api);
+
+        assert_eq!(hub.like_alert_seq, 0);
+        let track1 = Track {
+            id: 1001,
+            title: "Track One".into(),
+            ..Default::default()
+        };
+        let track2 = Track {
+            id: 1002,
+            title: "Track Two".into(),
+            ..Default::default()
+        };
+
+        hub.process_async_message(AsyncMessage::SecurityChallenge(ChallengeAction::Like {
+            account_id: 89,
+            track: Box::new(track1.clone()),
+            desired: true,
+            is_datadome: true,
+            reason: "DataDome 403".into(),
+        }));
+        assert_eq!(hub.like_alert_seq, 1);
+
+        // A second challenge while the first banner is still present must still advance like_alert_seq!
+        hub.process_async_message(AsyncMessage::SecurityChallenge(ChallengeAction::Like {
+            account_id: 89,
+            track: Box::new(track2.clone()),
+            desired: true,
+            is_datadome: false,
+            reason: "HTTP 403".into(),
+        }));
+        assert_eq!(hub.like_alert_seq, 2);
+
+        // A non-challenge like error must also advance like_alert_seq.
+        hub.likes.push(track2.clone());
+        hub.process_async_message(AsyncMessage::SocialUpdated(
+            89,
+            SocialKind::Like,
+            track2.id,
+            true,
+            None,
+            Err("Сетевой сбой".into()),
+        ));
+        assert_eq!(hub.like_alert_seq, 3);
+        assert!(hub.last_failed_like.is_some());
+
+        hub.logout();
+        assert_eq!(hub.like_alert_seq, 0);
+        assert!(hub.last_failed_like.is_none());
+
         drop(hub);
         let _ = std::fs::remove_dir_all(&root);
     }
 }
-
 
 fn fresh_reels(
     candidates: Vec<Track>,
@@ -3965,10 +4474,16 @@ fn fresh_reels(
 ) -> Vec<Track> {
     let mut seen: HashSet<_> = active.iter().map(|t| t.id).collect();
     seen.extend(recent.iter().copied());
-    candidates.into_iter().filter(|t| {
-        t.id != 0 && !t.is_snip() && !t.is_geo_blocked()
-            && !liked.contains(&t.id) && seen.insert(t.id)
-    }).collect()
+    candidates
+        .into_iter()
+        .filter(|t| {
+            t.id != 0
+                && !t.is_snip()
+                && !t.is_geo_blocked()
+                && !liked.contains(&t.id)
+                && seen.insert(t.id)
+        })
+        .collect()
 }
 
 fn remember_reels(recent: &mut std::collections::VecDeque<u64>, fresh: &[Track]) {
@@ -3987,13 +4502,21 @@ mod discovery_regressions {
     use super::*;
 
     fn track(id: u64) -> Track {
-        Track { id, duration: 180_000, ..Default::default() }
+        Track {
+            id,
+            duration: 180_000,
+            ..Default::default()
+        }
     }
 
     #[test]
     fn refresh_excludes_likes_recent_and_duplicates() {
-        let fresh = fresh_reels((1..=5).chain([5]).map(track).collect(),
-            &[track(1)], &[2,3].into(), &HashSet::from([4]));
+        let fresh = fresh_reels(
+            (1..=5).chain([5]).map(track).collect(),
+            &[track(1)],
+            &[2, 3].into(),
+            &HashSet::from([4]),
+        );
         assert_eq!(fresh.iter().map(|t| t.id).collect::<Vec<_>>(), vec![5]);
     }
 
@@ -4003,14 +4526,14 @@ mod discovery_regressions {
         let mut recent = Default::default();
         for page in 0..100 {
             let start = page * 20 + 1;
-            let batch: Vec<_> = (start..start+20).map(track).collect();
+            let batch: Vec<_> = (start..start + 20).map(track).collect();
             remember_reels(&mut recent, &batch);
             let index = active.len().saturating_sub(8);
             active.extend(batch);
             let current = active[index].id;
             let trim = reels_trim(active.len(), index);
             active.drain(..trim);
-            assert_eq!(active[index-trim].id, current);
+            assert_eq!(active[index - trim].id, current);
             assert!(active.len() <= 100 && recent.len() <= 600);
         }
         assert_eq!(recent.front(), Some(&1401));

@@ -1,16 +1,22 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod crash;
+#[cfg(target_os = "linux")]
+mod linux_tray;
+#[cfg(target_os = "windows")]
 mod tray_menu;
 
-#[cfg(all(feature = "egui-ui", not(feature = "gpui-ui")))]
+#[cfg(feature = "egui-ui")]
 use eframe::egui_wgpu::{self, wgpu};
 use parking_lot::Mutex;
-#[cfg(all(feature = "egui-ui", not(feature = "gpui-ui")))]
+#[cfg(feature = "egui-ui")]
 use rc_ui::RustsoundApp;
-use rc_ui_core::{TrayCommand, TrayMenuSnapshot, UiWakeSlot, new_wake_slot, wake_ui};
+use rc_ui_core::{TrayCommand, TrayMenuSnapshot, UiWakeSlot, wake_ui, new_wake_slot};
 use std::sync::Arc;
-use std::sync::mpsc::{self, Receiver};
+use std::sync::mpsc::Receiver;
+#[cfg(target_os = "windows")]
+use std::sync::mpsc;
+#[cfg(target_os = "windows")]
 use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
 
 // High-resolution master logo (preserves exact aspect ratio when rendered to icons & taskbar)
@@ -19,7 +25,7 @@ const LOGO_HD_PNG: &[u8] = include_bytes!("../../rc-ui/assets/logo_hd.png");
 // A minimized winit window may stop receiving frames altogether.
 // Ask Windows to reclaim cold resident pages once per idle period,
 // never during active playback or on every background tick.
-#[cfg(all(feature = "egui-ui", not(feature = "gpui-ui")))]
+#[cfg(all(feature = "egui-ui", target_os = "windows"))]
 fn watch_idle_window(hwnd: isize, snapshot: Arc<Mutex<TrayMenuSnapshot>>) {
     use std::time::Duration;
     use windows_sys::Win32::System::Threading::{GetCurrentProcess, SetProcessWorkingSetSize};
@@ -45,6 +51,28 @@ fn watch_idle_window(hwnd: isize, snapshot: Arc<Mutex<TrayMenuSnapshot>>) {
     });
 }
 
+#[cfg(all(feature = "egui-ui", target_os = "linux"))]
+fn watch_idle_window(hwnd: isize, snapshot: Arc<Mutex<TrayMenuSnapshot>>) {
+    use std::time::Duration;
+    let _ = std::thread::Builder::new().name("idle-memory".into()).spawn(move || {
+        let mut idle_ticks = 0u8;
+        loop {
+            std::thread::sleep(Duration::from_secs(2));
+            if !rc_ui::win_dwm::is_window_hidden_or_minimized(hwnd) || snapshot.lock().is_playing {
+                idle_ticks = 0;
+                continue;
+            }
+            idle_ticks = idle_ticks.saturating_add(1);
+            if idle_ticks == 5 {
+                rc_ui::win_dwm::trim_working_set_once();
+            }
+        }
+    });
+}
+
+#[cfg(all(feature = "egui-ui", not(any(target_os = "windows", target_os = "linux"))))]
+fn watch_idle_window(_hwnd: isize, _snapshot: Arc<Mutex<TrayMenuSnapshot>>) {}
+
 fn main() {
     crash::install_crash_hook();
     let _ = tracing_subscriber::fmt()
@@ -59,16 +87,32 @@ fn main() {
 
     let args: Vec<String> = std::env::args().skip(1).collect();
     let start_minimized = args.iter().any(|a| a == "--minimized");
+    let smoke_exit = args.iter().any(|a| a == "--smoke-exit");
+    let post_update = args.iter().any(|a| a == "--post-update");
+    let force_gl = args.iter().any(|a| a == "--gl")
+        || std::env::var("RUSTSOUND_BACKEND")
+            .is_ok_and(|v| v.eq_ignore_ascii_case("gl"));
+    let force_vulkan = std::env::var("RUSTSOUND_BACKEND")
+        .is_ok_and(|v| v.eq_ignore_ascii_case("vulkan"));
     let warp_mode = args.iter().any(|arg| arg == "--safe-warp");
-    let safe_mode = warp_mode || args.iter().any(|arg| arg == "--safe");
-    let stage = if warp_mode { "WARP" } else if safe_mode { "safe" } else { "normal" };
+    let safe_mode = warp_mode || args.iter().any(|arg| arg == "--safe" || arg == "--safe-mode");
+    let stage = if warp_mode {
+        "WARP"
+    } else if safe_mode {
+        "safe"
+    } else if force_gl {
+        "gl"
+    } else {
+        "normal"
+    };
     startup_log(stage, "Starting UI");
     let urls: Vec<&String> = args
         .iter()
         .filter(|arg| rc_core::ipc::is_soundcloud_url(arg))
         .collect();
 
-    let _instance_guard = match acquire_single_instance(&urls) {
+    let wake_slot = new_wake_slot();
+    let _instance_guard = match acquire_single_instance(&urls, wake_slot.clone(), post_update) {
         Some(guard) => guard,
         None => return,
     };
@@ -80,32 +124,13 @@ fn main() {
         }
     }
 
-    tray_menu::enable_win_dark_menus();
-
-    let wake_slot = new_wake_slot();
     let tray_snapshot: Arc<Mutex<TrayMenuSnapshot>> =
         Arc::new(Mutex::new(TrayMenuSnapshot::default()));
     let (_tray_guard, tray_rx) = setup_system_tray(wake_slot.clone(), tray_snapshot.clone());
 
     let app_init_error = Arc::new(Mutex::new(None::<String>));
 
-    #[cfg(feature = "gpui-ui")]
-    let run_result: Result<Result<(), String>, Box<dyn std::any::Any + Send>> = {
-        let _ = &app_init_error;
-        let opts = rc_gpui::GpuiLaunchOptions {
-            start_minimized: start_minimized && _tray_guard.is_some(),
-            safe_mode,
-            warp_mode,
-            tray_rx,
-            tray_snapshot: tray_snapshot.clone(),
-            wake_slot: wake_slot.clone(),
-        };
-        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            rc_gpui::run_gpui_app(opts).map_err(|e| format!("{e:#}"))
-        }))
-    };
-
-    #[cfg(all(feature = "egui-ui", not(feature = "gpui-ui")))]
+    #[cfg(feature = "egui-ui")]
     let run_result: Result<Result<(), String>, Box<dyn std::any::Any + Send>> = {
         let window_icon = build_window_icon();
         let preopened_storage = rc_core::Storage::open().ok();
@@ -113,37 +138,93 @@ fn main() {
             .as_ref()
             .and_then(|st| st.get_json::<[f32; 2]>("main_window_size_v1"))
             .unwrap_or([1360.0, 840.0]);
-        let (initial_size, initial_pos) = initial_window_geometry(saved_win_size);
+        let use_ssd_decorations = cfg!(target_os = "linux")
+            && preopened_storage
+                .as_ref()
+                .and_then(|st| st.get_json::<rc_ui_core::prefs::AppPrefs>("app_prefs_v1"))
+                .is_some_and(|p| p.linux_ssd_decorations);
+        let (initial_size, initial_min_size, initial_pos) = if start_minimized && _tray_guard.is_some() {
+            let (sz, pos) = initial_window_geometry(saved_win_size);
+            (sz, [560.0, 460.0], pos)
+        } else {
+            let (sz, pos) = initial_splash_geometry(460.0, 300.0);
+            (sz, sz, pos)
+        };
 
-        // DX12 primary for crisp DWM Acrylic/Mica on Win10/11 with safe fallback to Vulkan/GL + LowPower GPU!
-        let mut wgpu_config = egui_wgpu::WgpuConfiguration::default();
+        // Windows: DX12 primary for DWM Acrylic/Mica with safe fallback to Vulkan/GL + WARP.
+        // Linux: Vulkan | GL primary (or RUSTSOUND_BACKEND/--gl/--safe-mode), software GL fallback.
+        let mut wgpu_config = egui_wgpu::WgpuConfiguration::default()
+            .with_surface_config(egui_wgpu::SurfaceConfig::LOW_LATENCY);
         if let egui_wgpu::WgpuSetup::CreateNew(ref mut setup) = wgpu_config.wgpu_setup {
-            setup.instance_descriptor.backends = if warp_mode {
-                setup.native_adapter_selector = Some(Arc::new(|adapters, surface| {
-                    adapters
-                        .iter()
-                        .find(|adapter| {
-                            adapter.get_info().device_type == wgpu::DeviceType::Cpu
-                                && surface.is_none_or(|surface| adapter.is_surface_supported(surface))
-                        })
-                        .cloned()
-                        .ok_or_else(|| "Microsoft WARP adapter unavailable".to_string())
-                }));
-                wgpu::Backends::DX12
-            } else if safe_mode {
-                wgpu::Backends::VULKAN | wgpu::Backends::GL
-            } else {
-                wgpu::Backends::DX12 | wgpu::Backends::GL
-            };
+            #[cfg(target_os = "windows")]
+            {
+                setup.instance_descriptor.backends = if warp_mode {
+                    setup.native_adapter_selector = Some(Arc::new(|adapters, surface| {
+                        adapters
+                            .iter()
+                            .find(|adapter| {
+                                adapter.get_info().device_type == wgpu::DeviceType::Cpu
+                                    && surface.is_none_or(|surface| adapter.is_surface_supported(surface))
+                            })
+                            .cloned()
+                            .ok_or_else(|| "Microsoft WARP adapter unavailable".to_string())
+                    }));
+                    wgpu::Backends::DX12
+                } else if safe_mode {
+                    wgpu::Backends::VULKAN | wgpu::Backends::GL
+                } else {
+                    wgpu::Backends::DX12 | wgpu::Backends::GL
+                };
+                if !safe_mode || warp_mode {
+                    setup
+                        .instance_descriptor
+                        .backend_options
+                        .dx12
+                        .presentation_system = wgpu::Dx12SwapchainKind::DxgiFromVisual;
+                    startup_log(stage, "DX12 presentation_system = DxgiFromVisual");
+                }
+            }
+            #[cfg(not(target_os = "windows"))]
+            {
+                setup.instance_descriptor.backends = if warp_mode || safe_mode || force_gl {
+                    wgpu::Backends::GL
+                } else if force_vulkan {
+                    wgpu::Backends::VULKAN
+                } else {
+                    wgpu::Backends::VULKAN | wgpu::Backends::GL
+                };
+                startup_log(
+                    stage,
+                    &format!("Linux wgpu backends = {:?}", setup.instance_descriptor.backends),
+                );
+            }
             setup.power_preference = wgpu::PowerPreference::LowPower;
+            setup.device_descriptor = Arc::new(|adapter| {
+                let base_limits = if adapter.get_info().backend == wgpu::Backend::Gl {
+                    wgpu::Limits::downlevel_webgl2_defaults()
+                } else {
+                    wgpu::Limits::default()
+                };
+                wgpu::DeviceDescriptor {
+                    label: Some("rustsound wgpu device"),
+                    required_limits: wgpu::Limits {
+                        max_texture_dimension_2d: 8192,
+                        ..base_limits
+                    },
+                    memory_hints: wgpu::MemoryHints::MemoryUsage,
+                    ..Default::default()
+                }
+            });
         }
 
+        let _ = (force_gl, force_vulkan);
         let mut viewport = egui::ViewportBuilder::default()
             .with_title("Rustsound")
+            .with_app_id("rustsound")
             .with_inner_size(initial_size)
-            .with_min_inner_size([560.0, 460.0])
-            .with_decorations(false)
-            .with_transparent(!safe_mode)
+            .with_min_inner_size(initial_min_size)
+            .with_decorations(use_ssd_decorations)
+            .with_transparent(!safe_mode && !use_ssd_decorations)
             .with_visible(!start_minimized || _tray_guard.is_none());
         if let Some(pos) = initial_pos {
             viewport = viewport.with_position(pos);
@@ -170,6 +251,7 @@ fn main() {
                     let hwnd = rc_ui::win_dwm::extract_hwnd(cc);
                     let idle_snapshot = tray_snap_for_app.clone();
                     let egui_ctx = cc.egui_ctx.clone();
+                    let egui_ctx_smoke = egui_ctx.clone();
                     *wake_for_app.lock() = Some(Arc::new(move || egui_ctx.request_repaint()));
                     let app = RustsoundApp::launch(
                         cc,
@@ -185,6 +267,18 @@ fn main() {
                     if hwnd != 0 {
                         watch_idle_window(hwnd, idle_snapshot);
                     }
+                    if smoke_exit {
+                        startup_log(stage, "smoke-ok");
+                        let _ = std::thread::Builder::new()
+                            .name("rc-smoke-exit".into())
+                            .spawn(move || {
+                                std::thread::sleep(std::time::Duration::from_millis(1200));
+                                egui_ctx_smoke.send_viewport_cmd(egui::ViewportCommand::Close);
+                                egui_ctx_smoke.request_repaint();
+                                std::thread::sleep(std::time::Duration::from_millis(800));
+                                std::process::exit(0);
+                            });
+                    }
                     Ok(app)
                 }),
             )
@@ -192,8 +286,8 @@ fn main() {
         }))
     };
 
-    #[cfg(not(any(feature = "egui-ui", feature = "gpui-ui")))]
-    compile_error!("Enable either the `egui-ui` or `gpui-ui` feature on `rc-app`.");
+    #[cfg(not(feature = "egui-ui"))]
+    compile_error!("Enable the egui-ui feature on rc-app.");
 
     match run_result {
         Ok(Ok(())) => {}
@@ -204,9 +298,14 @@ fn main() {
             };
             let init_error = app_init_error.lock().take();
             startup_log(stage, init_error.as_deref().unwrap_or(&reason));
+            let log_hint = if cfg!(target_os = "windows") {
+                "%TEMP%\\Rustsound-Startup.log"
+            } else {
+                "/tmp/Rustsound-Startup.log"
+            };
             if let Some(error) = init_error {
                 show_startup_error(&format!(
-                    "Не удалось открыть Rustsound.\n\n{error}\n\nЖурнал: %TEMP%\\Rustsound-Startup.log"
+                    "Не удалось открыть Rustsound.\n\n{error}\n\nЖурнал: {log_hint}"
                 ));
             } else if !warp_mode {
                 let next_stage = if safe_mode { "--safe-warp" } else { "--safe" };
@@ -214,22 +313,33 @@ fn main() {
                 drop(_tray_guard);
                 drop(_instance_guard);
                 match std::env::current_exe().and_then(|exe| {
-                    std::process::Command::new(exe)
-                        .args(args.iter().filter(|arg| {
-                            !matches!(arg.as_str(), "--safe" | "--safe-warp" | "--startup-retry")
-                        }))
-                        .arg(next_stage)
-                        .arg("--startup-retry")
-                        .spawn()
+                    let mut cmd = std::process::Command::new(exe);
+                    cmd.args(args.iter().filter(|arg| {
+                        !matches!(
+                            arg.as_str(),
+                            "--safe"
+                                | "--safe-mode"
+                                | "--safe-warp"
+                                | "--startup-retry"
+                                | "--post-update"
+                        )
+                    }))
+                    .arg(next_stage)
+                    .arg("--startup-retry");
+                    #[cfg(target_os = "linux")]
+                    if next_stage == "--safe-warp" {
+                        cmd.env("LIBGL_ALWAYS_SOFTWARE", "1");
+                    }
+                    cmd.spawn()
                 }) {
                     Ok(_) => return,
                     Err(error) => show_startup_error(&format!(
-                        "Не удалось запустить режим совместимости: {error}\n\nЖурнал: %TEMP%\\Rustsound-Startup.log"
+                        "Не удалось запустить режим совместимости: {error}\n\nЖурнал: {log_hint}"
                     )),
                 }
             } else {
                 show_startup_error(&format!(
-                    "Не удалось открыть окно Rustsound через программный рендерер.\n\n{reason}\n\nЖурнал: %TEMP%\\Rustsound-Startup.log"
+                    "Не удалось открыть окно Rustsound через программный рендерер.\n\n{reason}\n\nЖурнал: {log_hint}"
                 ));
             }
             std::process::exit(1);
@@ -237,7 +347,38 @@ fn main() {
     }
 }
 
-#[cfg(all(feature = "egui-ui", not(feature = "gpui-ui")))]
+#[cfg(all(feature = "egui-ui", target_os = "windows"))]
+fn initial_splash_geometry(splash_w: f32, splash_h: f32) -> ([f32; 2], Option<egui::Pos2>) {
+    use windows_sys::Win32::Graphics::Gdi::{
+        GetDC, GetDeviceCaps, GetMonitorInfoW, MONITOR_DEFAULTTOPRIMARY, MONITORINFO,
+        MonitorFromPoint, ReleaseDC,
+    };
+    unsafe {
+        let dc = GetDC(std::ptr::null_mut());
+        let dpi = GetDeviceCaps(dc, 90).max(96) as f32;
+        let _ = ReleaseDC(std::ptr::null_mut(), dc);
+        let scale = dpi / 96.0;
+        let mon = MonitorFromPoint(
+            windows_sys::Win32::Foundation::POINT { x: 0, y: 0 },
+            MONITOR_DEFAULTTOPRIMARY,
+        );
+        if mon.is_null() {
+            return ([splash_w, splash_h], None);
+        }
+        let mut info: MONITORINFO = std::mem::zeroed();
+        info.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
+        if GetMonitorInfoW(mon, &mut info) == 0 {
+            return ([splash_w, splash_h], None);
+        }
+        let work_w = ((info.rcWork.right - info.rcWork.left) as f32 / scale).max(splash_w);
+        let work_h = ((info.rcWork.bottom - info.rcWork.top) as f32 / scale).max(splash_h);
+        let x = info.rcWork.left as f32 / scale + (work_w - splash_w) * 0.5;
+        let y = info.rcWork.top as f32 / scale + (work_h - splash_h) * 0.5;
+        ([splash_w, splash_h], Some(egui::Pos2::new(x, y)))
+    }
+}
+
+#[cfg(all(feature = "egui-ui", target_os = "windows"))]
 fn initial_window_geometry(saved_size: [f32; 2]) -> ([f32; 2], Option<egui::Pos2>) {
     use windows_sys::Win32::Graphics::Gdi::{
         GetDC, GetDeviceCaps, GetMonitorInfoW, MONITOR_DEFAULTTOPRIMARY, MONITORINFO,
@@ -272,6 +413,38 @@ fn initial_window_geometry(saved_size: [f32; 2]) -> ([f32; 2], Option<egui::Pos2
     }
 }
 
+#[cfg(all(feature = "egui-ui", not(target_os = "windows")))]
+fn initial_splash_geometry(splash_w: f32, splash_h: f32) -> ([f32; 2], Option<egui::Pos2>) {
+    if let Some([wl, wt, ww, wh]) = rc_ui::win_dwm::monitor_work_area_logical(0, 1.0) {
+        let x = wl + (ww - splash_w) * 0.5;
+        let y = wt + (wh - splash_h) * 0.5;
+        ([splash_w, splash_h], Some(egui::Pos2::new(x, y)))
+    } else {
+        ([splash_w, splash_h], None)
+    }
+}
+
+#[cfg(all(feature = "egui-ui", not(target_os = "windows")))]
+fn initial_window_geometry(saved_size: [f32; 2]) -> ([f32; 2], Option<egui::Pos2>) {
+    if let Some([wl, wt, ww, wh]) = rc_ui::win_dwm::monitor_work_area_logical(0, 1.0) {
+        let min_w = (ww - 24.0).clamp(560.0, 960.0);
+        let min_h = (wh - 32.0).clamp(460.0, 640.0);
+        let logical_w = saved_size[0].clamp(min_w, (ww - 16.0).max(min_w));
+        let logical_h = saved_size[1].clamp(min_h, (wh - 24.0).max(min_h));
+        let x = wl + (ww - logical_w) * 0.5;
+        let y = wt + (wh - logical_h) * 0.5;
+        ([logical_w, logical_h], Some(egui::Pos2::new(x, y)))
+    } else {
+        (
+            [
+                saved_size[0].clamp(680.0, 1920.0),
+                saved_size[1].clamp(540.0, 1200.0),
+            ],
+            None,
+        )
+    }
+}
+
 fn startup_log(stage: &str, message: &str) {
     use std::io::Write;
     let path = std::env::temp_dir().join("Rustsound-Startup.log");
@@ -283,6 +456,7 @@ fn startup_log(stage: &str, message: &str) {
     }
 }
 
+#[cfg(target_os = "windows")]
 fn show_startup_error(message: &str) {
     use windows_sys::Win32::UI::WindowsAndMessaging::{MB_ICONERROR, MB_OK, MessageBoxW};
     let text: Vec<u16> = message.encode_utf16().chain([0]).collect();
@@ -297,8 +471,31 @@ fn show_startup_error(message: &str) {
     }
 }
 
+#[cfg(not(target_os = "windows"))]
+fn show_startup_error(message: &str) {
+    eprintln!("Rustsound error: {message}");
+    for (bin, args) in [
+        ("zenity", vec!["--error", "--title=Rustsound", "--text", message]),
+        ("kdialog", vec!["--title", "Rustsound", "--error", message]),
+        ("notify-send", vec!["-u", "critical", "Rustsound", message]),
+    ] {
+        if std::process::Command::new(bin)
+            .args(args)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .is_ok()
+        {
+            break;
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
 struct SingleInstanceGuard(isize);
 
+#[cfg(target_os = "windows")]
 impl Drop for SingleInstanceGuard {
     fn drop(&mut self) {
         if self.0 != 0 {
@@ -310,8 +507,31 @@ impl Drop for SingleInstanceGuard {
     }
 }
 
+#[cfg(target_os = "linux")]
+struct SingleInstanceGuard {
+    _lock_file: std::fs::File,
+    sock_path: Option<std::path::PathBuf>,
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for SingleInstanceGuard {
+    fn drop(&mut self) {
+        if let Some(ref p) = self.sock_path {
+            let _ = std::fs::remove_file(p);
+        }
+    }
+}
+
+#[cfg(not(any(target_os = "windows", target_os = "linux")))]
+struct SingleInstanceGuard;
+
 /// Ensures only one Rustsound instance runs at a time; focuses the existing window and forwards URLs if already open.
-fn acquire_single_instance(urls: &[&String]) -> Option<SingleInstanceGuard> {
+#[cfg(target_os = "windows")]
+fn acquire_single_instance(
+    urls: &[&String],
+    _wake_slot: UiWakeSlot,
+    _post_update: bool,
+) -> Option<SingleInstanceGuard> {
     use windows_sys::Win32::Foundation::{ERROR_ALREADY_EXISTS, GetLastError};
     use windows_sys::Win32::System::Threading::CreateMutexW;
     use windows_sys::Win32::UI::WindowsAndMessaging::{
@@ -349,11 +569,117 @@ fn acquire_single_instance(urls: &[&String]) -> Option<SingleInstanceGuard> {
     }
 }
 
+#[cfg(target_os = "linux")]
+fn acquire_single_instance(
+    urls: &[&String],
+    wake_slot: UiWakeSlot,
+    post_update: bool,
+) -> Option<SingleInstanceGuard> {
+    use std::io::{BufRead, BufReader};
+    use std::os::unix::fs::OpenOptionsExt;
+    use std::os::unix::io::AsRawFd;
+
+    let rt_dir = match rc_core::ipc::linux_runtime_dir() {
+        Ok(d) => d,
+        Err(err) => {
+            startup_log("ipc", &format!("runtime dir unavailable: {err}"));
+            show_startup_error(&format!(
+                "Не удалось подготовить runtime-каталог IPC Rustsound: {err}"
+            ));
+            return None;
+        }
+    };
+    let lock_path = rt_dir.join("instance.lock");
+    let lock_file = match std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .open(&lock_path)
+    {
+        Ok(f) => f,
+        Err(err) => {
+            show_startup_error(&format!(
+                "Не удалось создать блокировку экземпляра Rustsound: {err}"
+            ));
+            return None;
+        }
+    };
+    let mut locked = unsafe { libc::flock(lock_file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+    if locked != 0 && post_update {
+        // Wait briefly for the previous process to flush storage and release the lock during self-update.
+        for _ in 0..100 {
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            locked = unsafe { libc::flock(lock_file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+            if locked == 0 {
+                break;
+            }
+        }
+    }
+    if locked != 0 {
+        for url in urls {
+            let cmd = rc_core::ipc::IpcCommand::OpenUrl((*url).clone());
+            if rc_core::ipc::send_linux_ipc_command(&cmd).is_err() {
+                let _ = rc_core::ipc::queue_soundcloud_url(url);
+            }
+        }
+        let _ = rc_core::ipc::send_linux_ipc_command(&rc_core::ipc::IpcCommand::Focus);
+        return None;
+    }
+
+    let sock_path = rc_core::ipc::linux_ipc_socket_path().ok();
+    if let Ok(listener) = rc_core::ipc::bind_linux_ipc_listener() {
+        let _ = std::thread::Builder::new()
+            .name("rc-linux-ipc".into())
+            .spawn(move || {
+                for stream in listener.incoming().flatten() {
+                    let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(2)));
+                    let reader = BufReader::new(stream);
+                    for line in reader.lines().take(16).flatten() {
+                        match rc_core::ipc::parse_linux_ipc_line(&line) {
+                            Some(rc_core::ipc::IpcCommand::Focus) => {
+                                rc_ui::win_dwm::restore_and_focus(0);
+                                wake_ui(&wake_slot);
+                            }
+                            Some(rc_core::ipc::IpcCommand::OpenUrl(url)) => {
+                                let _ = rc_core::ipc::queue_soundcloud_url(&url);
+                                rc_ui::win_dwm::restore_and_focus(0);
+                                wake_ui(&wake_slot);
+                            }
+                            None => {}
+                        }
+                    }
+                }
+            });
+    }
+    Some(SingleInstanceGuard {
+        _lock_file: lock_file,
+        sock_path,
+    })
+}
+
+#[cfg(not(any(target_os = "windows", target_os = "linux")))]
+fn acquire_single_instance(
+    _urls: &[&String],
+    _wake_slot: UiWakeSlot,
+    _post_update: bool,
+) -> Option<SingleInstanceGuard> {
+    Some(SingleInstanceGuard)
+}
+
 /// Builds a razor-sharp, aspect-ratio-preserving icon inside a rounded dark obsidian badge (zero horizontal squashing!).
 fn render_crisp_badge_rgba(target_sz: u32) -> Option<Vec<u8>> {
     let img = image::load_from_memory(LOGO_HD_PNG).ok()?;
     let (src_w, src_h) = (img.width().max(1), img.height().max(1));
-    let pad = ((target_sz as f32) * 0.13).round() as u32;
+    let pad_ratio = if target_sz <= 24 {
+        0.06
+    } else if target_sz <= 40 {
+        0.09
+    } else {
+        0.12
+    };
+    let pad = ((target_sz as f32) * pad_ratio).round() as u32;
     let inner = target_sz.saturating_sub(pad * 2).max(8);
 
     let scale = (inner as f32 / src_w as f32).min(inner as f32 / src_h as f32);
@@ -387,15 +713,27 @@ fn render_crisp_badge_rgba(target_sz: u32) -> Option<Vec<u8>> {
         }
     }
 
-    // 2. Alpha-composite centered aspect-preserved crisp white logo on top
+    // 2. Alpha-composite centered aspect-preserved crisp white logo on top with small-size contrast boost
+    let alpha_gamma = if target_sz <= 24 {
+        0.78_f32
+    } else if target_sz <= 36 {
+        0.85_f32
+    } else if target_sz <= 52 {
+        0.92_f32
+    } else {
+        1.0_f32
+    };
     let ox = (target_sz - draw_w) / 2;
     let oy = (target_sz - draw_h) / 2;
     for y in 0..draw_h {
         for x in 0..draw_w {
             let sp = logo_scaled.get_pixel(x, y);
-            let fa = sp[3] as f32 / 255.0;
+            let mut fa = sp[3] as f32 / 255.0;
             if fa <= 0.001 {
                 continue;
+            }
+            if alpha_gamma < 0.999 {
+                fa = fa.powf(alpha_gamma);
             }
             let idx = (((oy + y) * target_sz + (ox + x)) * 4) as usize;
             out[idx] = (255.0 * fa + out[idx] as f32 * (1.0 - fa)).round() as u8;
@@ -406,7 +744,7 @@ fn render_crisp_badge_rgba(target_sz: u32) -> Option<Vec<u8>> {
     Some(out)
 }
 
-#[cfg(all(feature = "egui-ui", not(feature = "gpui-ui")))]
+#[cfg(feature = "egui-ui")]
 fn build_window_icon() -> Option<egui::IconData> {
     let rgba = render_crisp_badge_rgba(256)?;
     Some(egui::IconData {
@@ -416,11 +754,19 @@ fn build_window_icon() -> Option<egui::IconData> {
     })
 }
 
+#[cfg(target_os = "windows")]
 fn setup_system_tray(
     wake_slot: UiWakeSlot,
     tray_snapshot: Arc<Mutex<TrayMenuSnapshot>>,
 ) -> (Option<TrayIcon>, Option<Receiver<TrayCommand>>) {
-    let icon = render_crisp_badge_rgba(64).and_then(|rgba| Icon::from_rgba(rgba, 64, 64).ok());
+    let tray_sz = unsafe {
+        let sm = windows_sys::Win32::UI::WindowsAndMessaging::GetSystemMetrics(
+            windows_sys::Win32::UI::WindowsAndMessaging::SM_CXSMICON,
+        );
+        if sm > 0 { (sm as u32).clamp(16, 64) } else { 32 }
+    };
+    let icon = render_crisp_badge_rgba(tray_sz)
+        .and_then(|rgba| Icon::from_rgba(rgba, tray_sz, tray_sz).ok());
     let Some(icon) = icon else {
         return (None, None);
     };
@@ -435,16 +781,14 @@ fn setup_system_tray(
 
     let (tx, rx) = mpsc::channel();
 
-    // Event-driven TrayIconEvent listener:
-    // - Left click / double click: open Rustsound window
-    // - Right click: open custom obsidian-dark + orange owner-drawn Rustsound tray menu!
+    // Left click opens the player. Right click opens the compact menu.
     let _ = std::thread::Builder::new()
         .name("rc-tray-click".to_string())
         .spawn(move || {
             let tray_ev_rx = TrayIconEvent::receiver();
             while let Ok(ev) = tray_ev_rx.recv() {
                 match ev {
-                    TrayIconEvent::DoubleClick { .. }
+                    TrayIconEvent::DoubleClick { button: MouseButton::Left, .. }
                     | TrayIconEvent::Click {
                         button: MouseButton::Left,
                         button_state: MouseButtonState::Up,
@@ -459,7 +803,10 @@ fn setup_system_tray(
                         ..
                     } => {
                         let snap = tray_snapshot.lock().clone();
-                        tray_menu::show_dark_tray_menu(&tx, &wake_slot, snap);
+                        if let Some(cmd) = tray_menu::show(snap) {
+                            let _ = tx.send(cmd);
+                            wake_ui(&wake_slot);
+                        }
                     }
                     _ => {}
                 }
@@ -467,4 +814,21 @@ fn setup_system_tray(
         });
 
     (Some(tray), Some(rx))
+}
+
+#[cfg(target_os = "linux")]
+fn setup_system_tray(
+    wake_slot: UiWakeSlot,
+    tray_snapshot: Arc<Mutex<TrayMenuSnapshot>>,
+) -> (Option<linux_tray::LinuxTrayGuard>, Option<Receiver<TrayCommand>>) {
+    let icon_rgba = render_crisp_badge_rgba(48);
+    linux_tray::setup(wake_slot, tray_snapshot, icon_rgba, 48)
+}
+
+#[cfg(not(any(target_os = "windows", target_os = "linux")))]
+fn setup_system_tray(
+    _wake_slot: UiWakeSlot,
+    _tray_snapshot: Arc<Mutex<TrayMenuSnapshot>>,
+) -> (Option<()>, Option<Receiver<TrayCommand>>) {
+    (None, None)
 }

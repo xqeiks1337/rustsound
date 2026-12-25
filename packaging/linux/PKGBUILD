@@ -1,0 +1,45 @@
+# Maintainer: Rustsound Contributors
+# Arch Linux / Manjaro / CachyOS / EndeavourOS / AUR package template
+pkgname=rustsound-bin
+pkgver=1.2.3
+pkgrel=1
+pkgdesc="Native SoundCloud desktop client with DSP, live wallpapers, MPRIS2, and anti-block networking"
+arch=('x86_64' 'aarch64')
+url="https://github.com/xqeiks1337/rustsound"
+license=('GPL-3.0-only')
+depends=('alsa-lib' 'glibc' 'libxkbcommon')
+optdepends=(
+    'ffmpeg: live video wallpapers'
+    'pipewire-alsa: PipeWire audio backend via ALSA'
+    'pulseaudio-alsa: PulseAudio audio backend via ALSA'
+    'vulkan-icd-loader: Vulkan GPU renderer'
+    'mesa: OpenGL fallback renderer'
+    'wayland: native Wayland support'
+    'gnome-keyring: Freedesktop Secret Service keyring storage'
+    'kwallet: KDE Wallet Secret Service keyring storage'
+    'xdg-desktop-portal: Wayland file dialogs, color picker, and global shortcuts'
+    'discord: Rich Presence integration'
+)
+provides=('rustsound')
+conflicts=('rustsound' 'rustsound-git')
+options=('!strip')
+
+source_x86_64=("${url}/releases/download/v${pkgver}/rustsound-${pkgver}-x86_64.tar.gz")
+source_aarch64=("${url}/releases/download/v${pkgver}/rustsound-${pkgver}-aarch64.tar.gz")
+sha256sums_x86_64=('SKIP')
+sha256sums_aarch64=('SKIP')
+
+package() {
+    local srcdir_pkg="${srcdir}/rustsound-${pkgver}-${CARCH}"
+    install -Dm755 "${srcdir_pkg}/rustsound" "${pkgdir}/usr/bin/rustsound"
+    install -Dm644 "${srcdir_pkg}/rustsound.desktop" "${pkgdir}/usr/share/applications/rustsound.desktop"
+    install -Dm644 "${srcdir_pkg}/LICENSE" "${pkgdir}/usr/share/licenses/${pkgname}/LICENSE"
+    install -dm755 "${pkgdir}/usr/share/rustsound"
+    touch "${pkgdir}/usr/share/rustsound/.pkg-pacman"
+    for sz in 16 32 48 64 128 256 512; do
+        if [[ -f "${srcdir_pkg}/icons/${sz}x${sz}.png" ]]; then
+            install -Dm644 "${srcdir_pkg}/icons/${sz}x${sz}.png" \
+                "${pkgdir}/usr/share/icons/hicolor/${sz}x${sz}/apps/rustsound.png"
+        fi
+    done
+}

@@ -12,8 +12,8 @@ use flate2::read::{GzDecoder, ZlibDecoder};
 use http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode};
 use http_body_util::{BodyExt, Full};
 use hyper::Request;
-use hyper::client::conn::http1;
-use hyper_util::rt::TokioIo;
+use hyper::client::conn::{http1, http2};
+use hyper_util::rt::{TokioExecutor, TokioIo};
 use parking_lot::{Mutex, RwLock};
 use rustls::pki_types::ServerName;
 use serde::de::DeserializeOwned;
@@ -21,25 +21,31 @@ use std::collections::{BTreeMap, HashMap};
 use std::io::Read;
 use std::net::{IpAddr, SocketAddr};
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::task::{Context as TaskContext, Poll};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::net::TcpStream;
-use tokio::sync::Semaphore;
+use tokio::sync::{OnceCell, Semaphore, watch};
 use tokio::task::JoinSet;
 use tokio_rustls::TlsConnector;
 use url::Url;
 
-pub const DEFAULT_USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36";
+pub const DEFAULT_USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/138.0.0.0 Safari/537.36";
 
-const MAX_RESPONSE_BYTES: usize = 128 * 1024 * 1024;
 
-/// Underlying transport socket before application-layer TLS (direct/desync TCP or TLS-encrypted HTTPS proxy tunnel).
+pub(crate) const MAX_RESPONSE_BYTES: usize = 128 * 1024 * 1024;
+
+/// Underlying transport socket before application-layer TLS (direct/desync TCP, TLS proxy tunnel, or WS/WSS tunnel).
+#[allow(clippy::large_enum_variant)]
 pub enum TransportStream {
     Direct(DesyncTcpStream),
     TlsProxy(Box<tokio_rustls::client::TlsStream<TcpStream>>),
+    WsTunnel(crate::proxy_tunnel::WsTunnel),
+    WsTunnelDesync(
+        Box<crate::proxy_tunnel::WsTunnel<tokio_tungstenite::MaybeTlsStream<DesyncTcpStream>>>,
+    ),
 }
 
 impl std::fmt::Debug for TransportStream {
@@ -47,6 +53,8 @@ impl std::fmt::Debug for TransportStream {
         match self {
             Self::Direct(_) => f.write_str("TransportStream::Direct"),
             Self::TlsProxy(_) => f.write_str("TransportStream::TlsProxy"),
+            Self::WsTunnel(_) => f.write_str("TransportStream::WsTunnel"),
+            Self::WsTunnelDesync(_) => f.write_str("TransportStream::WsTunnelDesync"),
         }
     }
 }
@@ -60,6 +68,8 @@ impl AsyncRead for TransportStream {
         match self.get_mut() {
             Self::Direct(s) => Pin::new(s).poll_read(cx, buf),
             Self::TlsProxy(s) => Pin::new(s.as_mut()).poll_read(cx, buf),
+            Self::WsTunnel(s) => Pin::new(s).poll_read(cx, buf),
+            Self::WsTunnelDesync(s) => Pin::new(s.as_mut()).poll_read(cx, buf),
         }
     }
 }
@@ -73,6 +83,8 @@ impl AsyncWrite for TransportStream {
         match self.get_mut() {
             Self::Direct(s) => Pin::new(s).poll_write(cx, buf),
             Self::TlsProxy(s) => Pin::new(s.as_mut()).poll_write(cx, buf),
+            Self::WsTunnel(s) => Pin::new(s).poll_write(cx, buf),
+            Self::WsTunnelDesync(s) => Pin::new(s.as_mut()).poll_write(cx, buf),
         }
     }
 
@@ -80,6 +92,8 @@ impl AsyncWrite for TransportStream {
         match self.get_mut() {
             Self::Direct(s) => Pin::new(s).poll_flush(cx),
             Self::TlsProxy(s) => Pin::new(s.as_mut()).poll_flush(cx),
+            Self::WsTunnel(s) => Pin::new(s).poll_flush(cx),
+            Self::WsTunnelDesync(s) => Pin::new(s.as_mut()).poll_flush(cx),
         }
     }
 
@@ -87,6 +101,8 @@ impl AsyncWrite for TransportStream {
         match self.get_mut() {
             Self::Direct(s) => Pin::new(s).poll_shutdown(cx),
             Self::TlsProxy(s) => Pin::new(s.as_mut()).poll_shutdown(cx),
+            Self::WsTunnel(s) => Pin::new(s).poll_shutdown(cx),
+            Self::WsTunnelDesync(s) => Pin::new(s.as_mut()).poll_shutdown(cx),
         }
     }
 }
@@ -98,15 +114,18 @@ pub fn validate_proxy_url(raw: &str) -> Result<String> {
         return Err(anyhow!("Адрес прокси пуст"));
     }
     if trimmed.chars().any(|c| c.is_whitespace() || c.is_control()) {
-        return Err(anyhow!("Адрес прокси содержит пробелы или управляющие символы"));
+        return Err(anyhow!(
+            "Адрес прокси содержит пробелы или управляющие символы"
+        ));
     }
     let normalized = if trimmed.contains("://") {
         trimmed.to_string()
     } else {
         format!("socks5://{trimmed}")
     };
-    let parsed = Url::parse(&normalized)
-        .map_err(|_| anyhow!("Неверный формат URL прокси (пример: socks5://127.0.0.1:1080 или http://host:8080)"))?;
+    let parsed = Url::parse(&normalized).map_err(|_| {
+        anyhow!("Неверный формат URL прокси (пример: socks5://127.0.0.1:1080 или http://host:8080)")
+    })?;
     match parsed.scheme() {
         "socks5" | "socks5h" | "http" | "https" => {}
         other => {
@@ -149,12 +168,11 @@ pub fn validate_api_relay_url(raw: &str) -> Result<String> {
             "Адрес API-релея содержит пробелы или управляющие символы"
         ));
     }
-    let parsed = Url::parse(trimmed)
-        .map_err(|_| anyhow!("Неверный формат URL API-релея (пример: https://worker.workers.dev)"))?;
+    let parsed = Url::parse(trimmed).map_err(|_| {
+        anyhow!("Неверный формат URL API-релея (пример: https://worker.workers.dev)")
+    })?;
     if parsed.scheme() != "https" {
-        return Err(anyhow!(
-            "API-релей должен использовать HTTPS (https://...)"
-        ));
+        return Err(anyhow!("API-релей должен использовать HTTPS (https://...)"));
     }
     if parsed.host_str().is_none_or(|h| h.is_empty()) {
         return Err(anyhow!("В адресе API-релея не указан хост"));
@@ -172,26 +190,158 @@ pub fn validate_api_relay_url(raw: &str) -> Result<String> {
     Ok(trimmed.trim_end_matches('/').to_string())
 }
 
+const AUTO_PROBE_RACE_CAP: usize = 20;
+
+fn build_probe_pairs(
+    ips: &[IpAddr],
+    strategies: &[DesyncStrategy],
+    cap: usize,
+) -> Vec<(IpAddr, DesyncStrategy)> {
+    if ips.is_empty() || strategies.is_empty() || cap == 0 {
+        return Vec::new();
+    }
+    let mut pairs = Vec::with_capacity((strategies.len() * 2).min(cap));
+    // Always enqueue every strategy's primary IP first so none (e.g. `Disabled`) can be truncated.
+    for (s_idx, &strat) in strategies.iter().enumerate() {
+        if pairs.len() >= cap {
+            return pairs;
+        }
+        pairs.push((ips[s_idx % ips.len()], strat));
+    }
+    if ips.len() > 1 {
+        for (s_idx, &strat) in strategies.iter().enumerate() {
+            if pairs.len() >= cap {
+                break;
+            }
+            let primary_ip = ips[s_idx % ips.len()];
+            let alt_ip = ips[(s_idx + 1) % ips.len()];
+            if alt_ip != primary_ip {
+                pairs.push((alt_ip, strat));
+            }
+        }
+    }
+    pairs
+}
+
+async fn connect_tcp_happy_eyeballs(
+    ips: &[IpAddr],
+    port: u16,
+    stagger_step: Duration,
+    per_socket_timeout: Duration,
+    total_budget: Duration,
+) -> Result<TcpStream> {
+    let mut tcp_set = JoinSet::new();
+    for (idx, &ip) in ips.iter().enumerate() {
+        let stagger = stagger_step.saturating_mul(idx as u32);
+        tcp_set.spawn(async move {
+            if !stagger.is_zero() {
+                tokio::time::sleep(stagger).await;
+            }
+            match tokio::time::timeout(
+                per_socket_timeout,
+                TcpStream::connect(SocketAddr::new(ip, port)),
+            )
+            .await
+            {
+                Ok(Ok(tcp)) => Ok(tcp),
+                Ok(Err(e)) => Err(anyhow!("TCP {ip}:{port} -> {e}")),
+                Err(_) => Err(anyhow!("TCP timeout {ip}:{port}")),
+            }
+        });
+    }
+    let deadline = tokio::time::Instant::now() + total_budget;
+    let mut last_err = None;
+    loop {
+        match tokio::time::timeout_at(deadline, tcp_set.join_next()).await {
+            Ok(Some(Ok(Ok(tcp)))) => {
+                tcp_set.abort_all();
+                return Ok(tcp);
+            }
+            Ok(Some(Ok(Err(e)))) => last_err = Some(e),
+            Ok(Some(Err(e))) => last_err = Some(anyhow!("TCP task: {e}")),
+            Ok(None) => break,
+            Err(_) => {
+                tcp_set.abort_all();
+                last_err.get_or_insert_with(|| anyhow!("TCP Happy-Eyeballs timeout"));
+                break;
+            }
+        }
+    }
+    Err(last_err.unwrap_or_else(|| anyhow!("No candidate IPs to connect")))
+}
+
+/// Validates a user-provided custom HTTPS DoH endpoint URL (no credentials, query, or fragment).
+pub fn validate_doh_url(raw: &str) -> Result<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(anyhow!("Адрес DoH-сервера пуст"));
+    }
+    if trimmed.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Err(anyhow!(
+            "Адрес DoH-сервера содержит пробелы или управляющие символы"
+        ));
+    }
+    let parsed = Url::parse(trimmed).map_err(|_| {
+        anyhow!("Неверный формат DoH URL (пример: https://dns.adguard-dns.com/resolve)")
+    })?;
+    if parsed.scheme() != "https" {
+        return Err(anyhow!("Кастомный DoH должен использовать HTTPS (https://...)"));
+    }
+    if parsed.host_str().is_none_or(|h| h.is_empty()) {
+        return Err(anyhow!("В адресе DoH не указан хост"));
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err(anyhow!(
+            "Адрес DoH не должен содержать логин или пароль"
+        ));
+    }
+    if parsed.query().is_some() || parsed.fragment().is_some() {
+        return Err(anyhow!(
+            "Адрес DoH не должен содержать query-параметры или фрагмент"
+        ));
+    }
+    Ok(trimmed.to_string())
+}
+
 /// Classifies a network/TLS/DNS/proxy error message into a concise diagnostic category.
 pub fn classify_network_error(err: &str) -> &'static str {
     let lower = err.to_ascii_lowercase();
-    if lower.contains("certificate") || lower.contains("invalidcert") || lower.contains("unknownissuer") {
+    if lower.contains("certificate")
+        || lower.contains("invalidcert")
+        || lower.contains("unknownissuer")
+    {
         "TLS certificate"
-    } else if lower.contains("10054") || lower.contains("connection reset") || lower.contains("forcibly closed") {
+    } else if lower.contains("10054")
+        || lower.contains("connection reset")
+        || lower.contains("forcibly closed")
+    {
         "TLS/TCP reset (10054)"
-    } else if lower.contains("unexpected eof") || lower.contains("close_notify") || lower.contains("eof") {
+    } else if lower.contains("unexpected eof")
+        || lower.contains("close_notify")
+        || lower.contains("eof")
+    {
         "TLS EOF"
     } else if lower.contains("tls timeout") || lower.contains("handshake timeout") {
         "TLS timeout"
     } else if lower.contains("tls") || lower.contains("handshake") || lower.contains("alert") {
         "TLS handshake"
-    } else if lower.contains("socks5") || lower.contains("proxy") || lower.contains("connect rejected") {
+    } else if lower.contains("socks5")
+        || lower.contains("proxy")
+        || lower.contains("connect rejected")
+    {
         "Proxy error"
-    } else if lower.contains("tcp timeout") || lower.contains("timed out") || lower.contains("timeout") || lower.contains("deadline") {
+    } else if lower.contains("tcp timeout")
+        || lower.contains("timed out")
+        || lower.contains("timeout")
+        || lower.contains("deadline")
+    {
         "Timeout"
     } else if lower.contains("10061") || lower.contains("connection refused") {
         "TCP refused"
-    } else if lower.contains("could not resolve") || lower.contains("dns") || lower.contains("lookup") {
+    } else if lower.contains("could not resolve")
+        || lower.contains("dns")
+        || lower.contains("lookup")
+    {
         "DNS error"
     } else if lower.contains("tcp") {
         "TCP error"
@@ -254,7 +404,8 @@ mod security_tests {
 
     #[tokio::test]
     async fn connection_pool_evicts_least_recently_used_entry() {
-        async fn make_ready_sender() -> (http1::SendRequest<Full<Bytes>>, tokio::task::JoinHandle<()>) {
+        async fn make_ready_sender()
+        -> (http1::SendRequest<Full<Bytes>>, tokio::task::JoinHandle<()>) {
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let addr = listener.local_addr().unwrap();
             let srv = tokio::spawn(async move {
@@ -296,7 +447,10 @@ mod security_tests {
         // Inserting a 3rd connection into a pool of max_total=2 must evict `k_old`, keeping `k_mid` and `k_new`.
         pool.put_at(k_new.clone(), s3, now, 2);
 
-        assert!(pool.take(&k_old).is_none(), "oldest connection must be evicted");
+        assert!(
+            pool.take(&k_old).is_none(),
+            "oldest connection must be evicted"
+        );
         assert!(pool.take(&k_mid).is_some(), "newer connection must remain");
         assert!(pool.take(&k_new).is_some(), "newest connection must remain");
 
@@ -346,7 +500,9 @@ mod security_tests {
                 let mut buf = [0u8; 2048];
                 let _ = s.read(&mut buf).await;
                 let _ = s
-                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+                    )
                     .await;
             }
         });
@@ -365,7 +521,13 @@ mod security_tests {
                 req.push(b[0]);
             }
             let first = String::from_utf8_lossy(&req);
-            let target_addr = first.lines().next().unwrap().split_whitespace().nth(1).unwrap();
+            let target_addr = first
+                .lines()
+                .next()
+                .unwrap()
+                .split_whitespace()
+                .nth(1)
+                .unwrap();
             let mut up = TcpStream::connect(target_addr).await.unwrap();
             c.write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
                 .await
@@ -509,7 +671,10 @@ mod security_tests {
             .await
             .unwrap();
         assert_eq!(resp.body.as_ref(), b"fallback");
-        assert_eq!(client.telemetry_snapshot().active_strategy, "Fallback Proxy");
+        assert_eq!(
+            client.telemetry_snapshot().active_strategy,
+            "Fallback Proxy"
+        );
         proxy_task.await.unwrap();
         working_task.await.unwrap();
     }
@@ -535,14 +700,216 @@ mod security_tests {
             timeout_secs: 6,
             ..Default::default()
         });
-        let err = client
-            .connect_and_tls("127.0.0.1", port)
-            .await
-            .unwrap_err();
+        let err = client.connect_and_tls("127.0.0.1", port).await.unwrap_err();
         let msg = format!("{err:#}");
-        assert!(msg.contains("категории:"), "must summarize error categories: {msg}");
-        assert!(msg.contains("первая:") && msg.contains("последняя:"), "must include first & last attempt: {msg}");
+        assert!(
+            msg.contains("категории:"),
+            "must summarize error categories: {msg}"
+        );
+        assert!(
+            msg.contains("первая:") && msg.contains("последняя:"),
+            "must include first & last attempt: {msg}"
+        );
         dropper_task.abort();
+    }
+
+    #[test]
+    fn mutation_requests_honor_preferred_fallback_proxy_without_retrying() {
+        let client = NetClient::new(NetConfig {
+            mode: NetMode::AutoAntiBlock,
+            upstream_proxy: Some("http://127.0.0.1:8080".to_string()),
+            use_doh: false,
+            use_cf_edge_pool: false,
+            ..Default::default()
+        });
+        // Before any host prefers proxy: PUT does 1 direct attempt
+        let (attempts, proxy, proxy_first) =
+            client.request_route_plan("https", "api-v2.soundcloud.com", &Method::PUT);
+        assert_eq!(attempts, 1);
+        assert_eq!(proxy.as_deref(), Some("http://127.0.0.1:8080"));
+        assert!(!proxy_first);
+
+        // After GET proved fallback proxy works for api-v2.soundcloud.com:
+        client.remember_proxy("api-v2.soundcloud.com", "http://127.0.0.1:8080");
+        for method in [Method::PUT, Method::POST, Method::DELETE] {
+            let (attempts, proxy, proxy_first) =
+                client.request_route_plan("https", "api-v2.soundcloud.com", &method);
+            assert_eq!(attempts, 1, "mutations must never blindly retry");
+            assert_eq!(proxy.as_deref(), Some("http://127.0.0.1:8080"));
+            assert!(
+                proxy_first,
+                "{method} must route through the proven fallback proxy"
+            );
+        }
+    }
+
+    #[test]
+    fn browser_user_agent_sanitization_rejects_header_injection() {
+        let client = NetClient::new(NetConfig::default());
+        client.set_browser_user_agent(Some(
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/142.0.0.0".to_string(),
+        ));
+        assert_eq!(
+            client.browser_user_agent().as_deref(),
+            Some("Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/142.0.0.0")
+        );
+        client.set_browser_user_agent(Some("Mozilla/5.0\r\nX-Injected: evil".to_string()));
+        assert!(client.browser_user_agent().is_none());
+    }
+
+    #[tokio::test]
+    async fn no_duplicate_accept_header() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = vec![0u8; 4096];
+            let n = sock.read(&mut buf).await.unwrap();
+            let req = String::from_utf8_lossy(&buf[..n]).into_owned();
+            sock.write_all(
+                b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+            )
+            .await
+            .unwrap();
+            req
+        });
+        let client = NetClient::new(NetConfig {
+            mode: NetMode::Direct,
+            use_doh: false,
+            use_cf_edge_pool: false,
+            ..Default::default()
+        });
+        let resp = client
+            .get_bytes(
+                &format!("http://127.0.0.1:{port}/test"),
+                &[("Accept", "application/json, text/javascript, */*; q=0.01")],
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.body.as_ref(), b"ok");
+        let raw_req = server.await.unwrap();
+        let accept_lines: Vec<_> = raw_req
+            .lines()
+            .filter(|l| l.to_ascii_lowercase().starts_with("accept:"))
+            .collect();
+        assert_eq!(
+            accept_lines.len(),
+            1,
+            "must NOT send duplicate Accept headers: {raw_req}"
+        );
+        assert!(
+            accept_lines[0].contains("application/json"),
+            "must preserve caller Accept header: {accept_lines:?}"
+        );
+        assert!(
+            raw_req
+                .to_ascii_lowercase()
+                .contains("accept-encoding: gzip, deflate, br"),
+            "must advertise brotli support: {raw_req}"
+        );
+    }
+
+    #[tokio::test]
+    async fn http2_alpn_and_h2_roundtrip() {
+        // 1. Verify TLS config advertises h2 before http/1.1 while h1 config stays http/1.1-only.
+        let client = NetClient::new(NetConfig {
+            mode: NetMode::Direct,
+            use_doh: false,
+            use_cf_edge_pool: false,
+            ..Default::default()
+        });
+        assert_eq!(
+            client.tls_config.alpn_protocols,
+            vec![b"h2".to_vec(), b"http/1.1".to_vec()]
+        );
+        assert_eq!(
+            client.tls_config_h1.alpn_protocols,
+            vec![b"http/1.1".to_vec()]
+        );
+
+        // 2. Verify Brotli decompression in decode_content_encoding.
+        // RFC 7932 valid Brotli stream for "hello brotli":
+        // WBITS=16 (1b: 0), ISLAST=0 (1b: 0), MNIBBLES=4 (2b: 00), MLEN-1=11 (16b: 0x000B),
+        // ISUNCOMPRESSED=1 (1b: 1), 3 zero pad bits -> [0xB0, 0x00, 0x10], raw payload,
+        // then empty final meta-block ISLAST=1, ISEMPTY=1 -> [0x03].
+        let mut br_stream = Vec::new();
+        let plain = b"hello brotli";
+        br_stream.extend_from_slice(&[0xB0, 0x00, 0x10]);
+        br_stream.extend_from_slice(plain);
+        br_stream.push(0x03);
+        let mut br_headers = HeaderMap::new();
+        br_headers.insert("content-encoding", HeaderValue::from_static("br"));
+        let decoded = decode_content_encoding(&br_headers, Bytes::from(br_stream)).unwrap();
+        assert_eq!(decoded.as_ref(), plain);
+
+        // Empty bodies (e.g. 204 No Content on track like) with compressed Content-Encoding must not fail.
+        for enc_val in ["gzip", "deflate", "br"] {
+            let mut h = HeaderMap::new();
+            h.insert("content-encoding", HeaderValue::from_static(enc_val));
+            let empty = decode_content_encoding(&h, Bytes::new())
+                .expect("empty body must not fail decompression");
+            assert!(empty.is_empty());
+        }
+        // Unknown token containing substring "br" must not falsely trigger Brotli decoder.
+        let mut brand_hdr = HeaderMap::new();
+        brand_hdr.insert("content-encoding", HeaderValue::from_static("x-brand"));
+        assert_eq!(
+            decode_content_encoding(&brand_hdr, Bytes::from_static(b"raw")).unwrap().as_ref(),
+            b"raw"
+        );
+
+        // 3. Verify real HTTP/2 framing, multiplexing, and pool reuse via hyper::client::conn::http2.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (tcp, _) = listener.accept().await.unwrap();
+            let h2_conn = hyper::server::conn::http2::Builder::new(TokioExecutor::new());
+            let service = hyper::service::service_fn(|req: Request<hyper::body::Incoming>| async move {
+                assert_eq!(req.version(), http::Version::HTTP_2);
+                assert!(
+                    !req.headers().contains_key("connection"),
+                    "HTTP/2 requests must not send Connection header"
+                );
+                let body = format!("h2:{}", req.uri().path());
+                Ok::<_, std::convert::Infallible>(hyper::Response::new(Full::new(Bytes::from(body))))
+            });
+            let _ = h2_conn.serve_connection(TokioIo::new(tcp), service).await;
+        });
+
+        let tcp = TcpStream::connect(addr).await.unwrap();
+        let (sender, conn) = http2::Builder::new(TokioExecutor::new())
+            .handshake(TokioIo::new(tcp))
+            .await
+            .unwrap();
+        tokio::spawn(async move {
+            let _ = conn.await;
+        });
+
+        let key = PoolKey {
+            scheme: "https".into(),
+            host: "h2.local.test".into(),
+            port: addr.port(),
+        };
+        let pool_gen = client.pool.generation();
+        client.pool.put(pool_gen, key.clone(), PooledSender::Http2(sender));
+
+        for path in ["/one", "/two"] {
+            let (pg, pooled, already_in_pool) = client.pool.take(&key).expect("H2 connection in pool");
+            assert!(pooled.is_h2());
+            assert!(already_in_pool);
+            let req = Request::builder()
+                .method(Method::GET)
+                .uri(format!("https://h2.local.test:{}{path}", addr.port()))
+                .body(Full::new(Bytes::new()))
+                .unwrap();
+            let resp = client
+                .send_on_connection(pooled, req, Some((&key, pg)), already_in_pool)
+                .await
+                .unwrap();
+            assert_eq!(resp.status, StatusCode::OK);
+            assert_eq!(resp.body.as_ref(), format!("h2:{path}").as_bytes());
+        }
+        server.abort();
     }
 }
 const MAX_DOWNLOAD_BYTES: u64 = 512 * 1024 * 1024;
@@ -558,8 +925,45 @@ struct PoolKey {
     port: u16,
 }
 
+enum PooledSender {
+    Http1(http1::SendRequest<Full<Bytes>>),
+    Http2(http2::SendRequest<Full<Bytes>>),
+}
+
+impl From<http1::SendRequest<Full<Bytes>>> for PooledSender {
+    fn from(s: http1::SendRequest<Full<Bytes>>) -> Self {
+        Self::Http1(s)
+    }
+}
+
+impl PooledSender {
+    fn is_ready(&self) -> bool {
+        match self {
+            Self::Http1(s) => s.is_ready(),
+            Self::Http2(s) => s.is_ready() && !s.is_closed(),
+        }
+    }
+
+    fn is_h2(&self) -> bool {
+        matches!(self, Self::Http2(_))
+    }
+
+    async fn send_request(
+        &mut self,
+        req: Request<Full<Bytes>>,
+    ) -> std::result::Result<hyper::Response<hyper::body::Incoming>, hyper::Error> {
+        match self {
+            Self::Http1(s) => s.send_request(req).await,
+            Self::Http2(s) => {
+                s.ready().await?;
+                s.send_request(req).await
+            }
+        }
+    }
+}
+
 struct PooledConn {
-    sender: http1::SendRequest<Full<Bytes>>,
+    sender: PooledSender,
     last_used: Instant,
 }
 
@@ -580,32 +984,55 @@ impl ConnectionPool {
         self.generation.load(Ordering::Acquire)
     }
 
-    fn take(&self, key: &PoolKey) -> Option<(u64, http1::SendRequest<Full<Bytes>>)> {
+    fn take(&self, key: &PoolKey) -> Option<(u64, PooledSender, bool)> {
         let pool_gen = self.generation();
         let mut map = self.idle.lock();
         let list = map.get_mut(key)?;
+        let now = Instant::now();
+        // Prefer an active multiplexed HTTP/2 connection without removing it from the pool.
+        for conn in list.iter_mut().rev() {
+            if conn.last_used.elapsed() <= POOL_IDLE_TTL
+                && let PooledSender::Http2(ref h2) = conn.sender
+                && h2.is_ready()
+                && !h2.is_closed()
+            {
+                conn.last_used = now;
+                return Some((pool_gen, PooledSender::Http2(h2.clone()), true));
+            }
+        }
         while let Some(conn) = list.pop() {
             if conn.last_used.elapsed() <= POOL_IDLE_TTL && conn.sender.is_ready() {
-                return Some((pool_gen, conn.sender));
+                return Some((pool_gen, conn.sender, false));
             }
         }
         None
     }
 
-    fn put(&self, conn_gen: u64, key: PoolKey, sender: http1::SendRequest<Full<Bytes>>) {
+    fn prune_closed(&self, key: &PoolKey) {
+        let mut map = self.idle.lock();
+        if let Some(list) = map.get_mut(key) {
+            list.retain(|c| c.last_used.elapsed() <= POOL_IDLE_TTL && c.sender.is_ready());
+            if list.is_empty() {
+                map.remove(key);
+            }
+        }
+    }
+
+    fn put(&self, conn_gen: u64, key: PoolKey, sender: impl Into<PooledSender>) {
         if conn_gen != self.generation.load(Ordering::Acquire) {
             return;
         }
-        self.put_at(key, sender, Instant::now(), POOL_MAX_TOTAL);
+        self.put_at(key, sender.into(), Instant::now(), POOL_MAX_TOTAL);
     }
 
     fn put_at(
         &self,
         key: PoolKey,
-        sender: http1::SendRequest<Full<Bytes>>,
+        sender: impl Into<PooledSender>,
         now: Instant,
         max_total: usize,
     ) {
+        let sender = sender.into();
         if !sender.is_ready() {
             return;
         }
@@ -645,10 +1072,7 @@ impl ConnectionPool {
 
         let entry = map.entry(key).or_default();
         if entry.len() >= POOL_MAX_PER_HOST
-            && let Some((old_idx, _)) = entry
-                .iter()
-                .enumerate()
-                .min_by_key(|(_, c)| c.last_used)
+            && let Some((old_idx, _)) = entry.iter().enumerate().min_by_key(|(_, c)| c.last_used)
         {
             entry.remove(old_idx);
         }
@@ -744,18 +1168,31 @@ fn replace_download(source: &std::path::Path, dest: &std::path::Path) -> std::io
     std::fs::rename(source, dest)
 }
 
-/// Core anti-block networking client (DoH + CloudFront Edge Pool + Keep-Alive Pool + Auto-Probing TLS Desync).
+/// Core anti-block networking client (DoH + CloudFront Edge Pool + HTTP/2 Keep-Alive Pool + Auto-Probing TLS Desync).
 pub struct NetClient {
     config: RwLock<NetConfig>,
     tls_config: Arc<rustls::ClientConfig>,
     tls: TlsConnector,
+    tls_config_h1: Arc<rustls::ClientConfig>,
+    tls_h1: TlsConnector,
     doh: DohResolver,
     cf_pool: CloudFrontEdgePool,
     strategies: StrategyCache,
+    strategy_in_flight: Mutex<HashMap<HostGroup, Arc<watch::Sender<bool>>>>,
+    strategy_delay_scale: Mutex<HashMap<(HostGroup, DesyncStrategy), u32>>,
+    ws_health: RwLock<HashMap<String, (u64, Instant, bool)>>,
     working_proxies: RwLock<HashMap<String, Instant>>,
     pool: ConnectionPool,
     outbound_sem: Arc<Semaphore>,
     telemetry: Arc<NetTelemetry>,
+    sc_cookies: RwLock<crate::sc_cookies::SoundCloudCookies>,
+    browser_user_agent: RwLock<Option<String>>,
+    #[cfg(windows)]
+    self_weak: Weak<Self>,
+    #[cfg(windows)]
+    mutation_bridge: OnceCell<crate::LocalBridgeHandle>,
+    #[cfg(windows)]
+    winhttp: Arc<crate::winhttp_mut::WinHttpClient>,
 }
 
 impl NetClient {
@@ -765,12 +1202,20 @@ impl NetClient {
 
         #[allow(deprecated)]
         let crypto_provider = Arc::new(rustls::crypto::ring::default_provider());
+        let mut tls_cfg_h1 = rustls::ClientConfig::builder_with_provider(crypto_provider.clone())
+            .with_safe_default_protocol_versions()
+            .expect("rustls default protocol versions")
+            .with_root_certificates(roots.clone())
+            .with_no_client_auth();
+        tls_cfg_h1.alpn_protocols = vec![b"http/1.1".to_vec()];
+        let tls_config_h1 = Arc::new(tls_cfg_h1);
+
         let mut tls_cfg = rustls::ClientConfig::builder_with_provider(crypto_provider)
             .with_safe_default_protocol_versions()
             .expect("rustls default protocol versions")
             .with_root_certificates(roots)
             .with_no_client_auth();
-        tls_cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
+        tls_cfg.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
         let tls_config = Arc::new(tls_cfg);
 
         let telemetry = Arc::new(NetTelemetry::new());
@@ -780,18 +1225,72 @@ impl NetClient {
         );
         *telemetry.active_strategy.write() = config.desync.title().to_string();
 
-        Arc::new(Self {
+        Arc::new_cyclic(|weak| Self {
             config: RwLock::new(config),
             tls: TlsConnector::from(tls_config.clone()),
-            doh: DohResolver::new(tls_config.clone()),
-            cf_pool: CloudFrontEdgePool::new(tls_config.clone()),
+            tls_h1: TlsConnector::from(tls_config_h1.clone()),
+            doh: DohResolver::new(tls_config_h1.clone()),
+            cf_pool: CloudFrontEdgePool::new(tls_config_h1.clone()),
             strategies: StrategyCache::default(),
+            strategy_in_flight: Mutex::new(HashMap::new()),
+            strategy_delay_scale: Mutex::new(HashMap::new()),
+            ws_health: RwLock::new(HashMap::new()),
             working_proxies: RwLock::new(HashMap::new()),
             pool: ConnectionPool::new(),
             outbound_sem: Arc::new(Semaphore::new(48)),
             tls_config,
+            tls_config_h1,
             telemetry,
+            sc_cookies: RwLock::new(Default::default()),
+            browser_user_agent: RwLock::new(None),
+            #[cfg(windows)]
+            self_weak: weak.clone(),
+            #[cfg(windows)]
+            mutation_bridge: OnceCell::new(),
+            #[cfg(windows)]
+            winhttp: Arc::new(crate::winhttp_mut::WinHttpClient::new()),
         })
+    }
+
+    pub fn replace_sc_cookies(&self, cookies: Vec<crate::SoundCloudCookie>) {
+        self.sc_cookies.write().replace(cookies);
+    }
+
+    pub fn update_sc_cookies(&self, cookies: Vec<crate::SoundCloudCookie>) {
+        self.sc_cookies.write().update(cookies);
+    }
+
+    pub fn clear_sc_cookies(&self) {
+        self.replace_sc_cookies(Vec::new());
+        *self.browser_user_agent.write() = None;
+    }
+
+    pub fn sc_cookie_value(&self, url: &str, name: &str) -> Option<String> {
+        let parsed = Url::parse(url).ok()?;
+        self.sc_cookies.read().cookie_value(&parsed, name)
+    }
+
+    pub fn export_sc_cookies(&self) -> Vec<crate::SoundCloudCookie> {
+        self.sc_cookies.read().export_cookies()
+    }
+
+    pub fn sc_cookies_revision(&self) -> u64 {
+        self.sc_cookies.read().revision()
+    }
+
+    pub fn set_browser_user_agent(&self, ua: Option<String>) {
+        let sanitized = ua.and_then(|raw| {
+            let trimmed = raw.trim();
+            (trimmed.len() >= 16
+                && trimmed.len() <= 512
+                && trimmed.bytes().all(|b| (0x20..=0x7E).contains(&b)))
+            .then(|| trimmed.to_string())
+        });
+        *self.browser_user_agent.write() = sanitized;
+    }
+
+    pub fn browser_user_agent(&self) -> Option<String> {
+        self.browser_user_agent.read().clone()
     }
 
     pub fn config(&self) -> NetConfig {
@@ -808,8 +1307,12 @@ impl NetClient {
         self.doh.clear_cache();
         self.cf_pool.clear();
         self.strategies.clear();
+        self.strategy_delay_scale.lock().clear();
+        self.ws_health.write().clear();
         self.pool.clear();
         self.working_proxies.write().clear();
+        #[cfg(windows)]
+        self.winhttp.invalidate_session();
     }
 
     pub fn export_strategy_cache(&self) -> Vec<PersistedStrategyEntry> {
@@ -836,14 +1339,65 @@ impl NetClient {
     }
 
     /// Прогревает и кэширует рабочую стратегию обхода и чистый IP для хоста (используется локальным мостом для браузера).
+    pub fn invalidate_host_strategy(&self, host: &str) {
+        self.strategies.invalidate(HostGroup::from_host(host));
+        if is_cloudfront_soundcloud_host(host)
+            && let Some(edge) = self.cf_pool.cached_edge()
+        {
+            self.cf_pool.mark_bad(edge.ip);
+        }
+    }
+
     pub async fn ensure_strategy_for_host(&self, host: &str, port: u16) {
         let cfg = self.config();
         if cfg.mode != NetMode::AutoAntiBlock || port != 443 {
             return;
         }
         let group = HostGroup::from_host(host);
-        if self.strategies.get(group).is_none() {
-            let _ = self.connect_and_tls(host, port).await;
+        if self.strategies.get(group).is_some() {
+            return;
+        }
+        // Single-flight deduplication per HostGroup so simultaneous browser CONNECTs share one probe race.
+        let leader = {
+            let mut map = self.strategy_in_flight.lock();
+            if let Some(existing) = map.get(&group) {
+                Err(existing.subscribe())
+            } else {
+                let (tx, _rx) = watch::channel(false);
+                let tx = Arc::new(tx);
+                map.insert(group, tx.clone());
+                Ok(tx)
+            }
+        };
+        match leader {
+            Ok(tx) => {
+                struct Guard<'a> {
+                    map: &'a Mutex<HashMap<HostGroup, Arc<watch::Sender<bool>>>>,
+                    group: HostGroup,
+                    tx: Arc<watch::Sender<bool>>,
+                }
+                impl Drop for Guard<'_> {
+                    fn drop(&mut self) {
+                        self.map.lock().remove(&self.group);
+                        let _ = self.tx.send(true);
+                    }
+                }
+                let _guard = Guard {
+                    map: &self.strategy_in_flight,
+                    group,
+                    tx,
+                };
+                if self.strategies.get(group).is_none() {
+                    let _ = self.connect_and_tls(host, port).await;
+                }
+            }
+            Err(mut rx) => {
+                let _ = tokio::time::timeout(
+                    Duration::from_secs(12),
+                    rx.wait_for(|done| *done),
+                )
+                .await;
+            }
         }
     }
 
@@ -852,8 +1406,12 @@ impl NetClient {
         self.doh.clear_cache();
         self.cf_pool.clear();
         self.strategies.clear();
+        self.strategy_delay_scale.lock().clear();
+        self.ws_health.write().clear();
         self.pool.clear();
         self.working_proxies.write().clear();
+        #[cfg(windows)]
+        self.winhttp.invalidate_session();
         self.probe_connectivity().await
     }
 
@@ -868,7 +1426,12 @@ impl NetClient {
             NetMode::AutoAntiBlock => {
                 let doh_ips = self
                     .doh
-                    .resolve("api-v2.soundcloud.com", cfg.use_doh, cfg.desync)
+                    .resolve_with_custom(
+                        "api-v2.soundcloud.com",
+                        cfg.use_doh,
+                        cfg.desync,
+                        cfg.custom_doh_url.as_deref(),
+                    )
                     .await
                     .unwrap_or_default();
                 *self.telemetry.doh_provider.write() = self.doh.last_provider();
@@ -904,10 +1467,11 @@ impl NetClient {
                     .await
                     .map(|_| start.elapsed().as_millis().max(1) as u64)
             }
-            NetMode::Direct | NetMode::UpstreamProxy => self
-                .connect_and_tls("api-v2.soundcloud.com", 443)
-                .await
-                .map(|_| start.elapsed().as_millis().max(1) as u64),
+            NetMode::Direct | NetMode::UpstreamProxy | NetMode::WsProxy | NetMode::MtprotoProxy => {
+                self.connect_and_tls("api-v2.soundcloud.com", 443)
+                    .await
+                    .map(|_| start.elapsed().as_millis().max(1) as u64)
+            }
         };
 
         match res {
@@ -919,6 +1483,8 @@ impl NetClient {
                     NetMode::AutoAntiBlock => format!("Active · {strat} ({ms} ms)"),
                     NetMode::Direct => format!("Direct ({ms} ms)"),
                     NetMode::UpstreamProxy => format!("Upstream Proxy ({ms} ms)"),
+                    NetMode::WsProxy => format!("WebSocket Proxy ({ms} ms)"),
+                    NetMode::MtprotoProxy => "MTProto unsupported for SoundCloud".into(),
                 };
                 Ok(ms)
             }
@@ -939,7 +1505,11 @@ impl NetClient {
         let mut steps = Vec::new();
         let mode_label = match cfg.mode {
             NetMode::AutoAntiBlock => {
-                if cfg.upstream_proxy.as_deref().is_some_and(|s| !s.trim().is_empty()) {
+                if cfg
+                    .upstream_proxy
+                    .as_deref()
+                    .is_some_and(|s| !s.trim().is_empty())
+                {
                     "Auto + Fallback Proxy"
                 } else {
                     "AutoAntiBlock"
@@ -947,6 +1517,8 @@ impl NetClient {
             }
             NetMode::Direct => "Direct",
             NetMode::UpstreamProxy => "UpstreamProxy",
+            NetMode::WsProxy => "WebSocketProxy",
+            NetMode::MtprotoProxy => "MTProto (unsupported)",
         };
 
         let hosts = [
@@ -962,7 +1534,10 @@ impl NetClient {
         let mut dns_ok_all = true;
         for (label, host) in hosts {
             let t0 = Instant::now();
-            if cfg.mode == NetMode::UpstreamProxy {
+            if matches!(
+                cfg.mode,
+                NetMode::UpstreamProxy | NetMode::WsProxy | NetMode::MtprotoProxy
+            ) {
                 let proxy_res = cfg
                     .upstream_proxy
                     .as_deref()
@@ -1032,7 +1607,10 @@ impl NetClient {
         let mut cdn_tcp_ok = false;
         for (label, host) in hosts {
             let t0 = Instant::now();
-            if cfg.mode == NetMode::UpstreamProxy {
+            if matches!(
+                cfg.mode,
+                NetMode::UpstreamProxy | NetMode::WsProxy | NetMode::MtprotoProxy
+            ) {
                 let res = self.connect_transport_tcp(host, 443).await;
                 let ms = t0.elapsed().as_millis().max(1) as u64;
                 let ok = res.is_ok();
@@ -1118,9 +1696,17 @@ impl NetClient {
 
         for (label, host, group) in [
             ("Website", "soundcloud.com", HostGroup::Website),
-            ("WebAssets (client_id)", "a-v2.sndcdn.com", HostGroup::WebAssets),
+            (
+                "WebAssets (client_id)",
+                "a-v2.sndcdn.com",
+                HostGroup::WebAssets,
+            ),
             ("API", "api-v2.soundcloud.com", HostGroup::Api),
-            ("MediaCDN", "cf-hls-media.sndcdn.com", HostGroup::CloudFrontCdn),
+            (
+                "MediaCDN",
+                "cf-hls-media.sndcdn.com",
+                HostGroup::CloudFrontCdn,
+            ),
         ] {
             let t0 = Instant::now();
             self.strategies.invalidate(group);
@@ -1230,7 +1816,9 @@ impl NetClient {
         });
 
         let recommendation = if overall_ok {
-            format!("Все этапы (DNS/TCP/TLS/HTTP для сайта, статики, API и CDN) пройдены через {active_strategy}.")
+            format!(
+                "Все этапы (DNS/TCP/TLS/HTTP для сайта, статики, API и CDN) пройдены через {active_strategy}."
+            )
         } else if api_ok && audio_cdn_ok && (!website_ok || !assets_ok) {
             "API и аудио CDN доступны, но сайт или статика bootstrap (soundcloud.com / a-v2.sndcdn.com) недоступны. Укажи резервный прокси или публичный API-релей.".to_string()
         } else if ip_block_suspected {
@@ -1275,24 +1863,48 @@ impl NetClient {
             return Ok(vec![ip]);
         }
 
+        let host_lc = host.to_ascii_lowercase();
+        let mut pinned = Vec::new();
+        for (pattern, raw_ip) in &cfg.pinned_ips {
+            let pat = pattern.trim().to_ascii_lowercase();
+            let matched = if let Some(suffix) = pat.strip_prefix("*.") {
+                host_lc == suffix || host_lc.ends_with(&format!(".{suffix}"))
+            } else {
+                host_lc == pat
+            };
+            if matched
+                && let Ok(ip) = raw_ip.trim().parse::<IpAddr>()
+                && !pinned.contains(&ip)
+            {
+                pinned.push(ip);
+            }
+        }
+
         let doh_ips = if cfg.mode == NetMode::AutoAntiBlock {
             self.doh
-                .resolve(host, cfg.use_doh, cfg.desync)
+                .resolve_with_custom(
+                    host,
+                    cfg.use_doh,
+                    cfg.desync,
+                    cfg.custom_doh_url.as_deref(),
+                )
                 .await
                 .unwrap_or_default()
         } else {
             tokio::net::lookup_host((host, 443))
-                .await?
-                .map(|s| s.ip())
-                .collect()
+                .await
+                .map(|it| it.map(|s| s.ip()).collect())
+                .unwrap_or_default()
         };
 
-        let mut ips = Vec::new();
+        let mut ips = pinned;
         if cfg.mode == NetMode::AutoAntiBlock
             && cfg.use_cf_edge_pool
             && is_cloudfront_soundcloud_host(host)
         {
-            if let Some(edge) = self.cf_pool.cached_edge() {
+            if let Some(edge) = self.cf_pool.cached_edge()
+                && !ips.contains(&edge.ip)
+            {
                 ips.push(edge.ip);
             }
             for ip in self.cf_pool.candidate_ips(&doh_ips) {
@@ -1301,7 +1913,11 @@ impl NetClient {
                 }
             }
         } else {
-            ips = doh_ips;
+            for ip in doh_ips {
+                if !ips.contains(&ip) {
+                    ips.push(ip);
+                }
+            }
         }
 
         if ips.is_empty() {
@@ -1334,10 +1950,81 @@ impl NetClient {
                 })?;
             return tokio::time::timeout(
                 timeout,
-                connect_via_upstream_proxy(proxy_url, host, port, &self.tls),
+                connect_via_upstream_proxy(proxy_url, host, port, &self.tls_h1),
             )
             .await
             .context("Proxy connect timeout")?;
+        }
+
+        if cfg.mode == NetMode::MtprotoProxy {
+            return Err(anyhow!(
+                "MTProto обслуживает только Telegram и не может туннелировать HTTPS к SoundCloud. Выбери HTTP CONNECT, SOCKS5 или совместимый WebSocket-прокси."
+            ));
+        }
+
+        if cfg.mode == NetMode::WsProxy {
+            let ws_pool = cfg
+                .ws_proxy
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| anyhow!("Режим «WS прокси» включён, но адрес прокси не указан"))?;
+            let ws_res = tokio::time::timeout(
+                timeout,
+                self.connect_via_ws_pool(ws_pool, host, port, &cfg),
+            )
+            .await
+            .context("WS proxy connect timeout")
+            .and_then(|r| r.context("WS proxy connect failed"));
+            match ws_res {
+                Ok(stream) => return Ok(stream),
+                Err(ws_err) if cfg.ws_fallback_direct => {
+                    tracing::warn!(
+                        "WS proxy pool failed for {host}:{port}, falling back to direct TCP: {ws_err:#}"
+                    );
+                    let ips = self.resolve_candidate_ips(host, &cfg).await?;
+                    let strategy = if cfg.desync == DesyncStrategy::Auto {
+                        DesyncStrategy::TlsHeaderSplitSni
+                    } else {
+                        cfg.desync
+                    };
+                    for ip in ips.into_iter().take(4) {
+                        if let Ok(Ok(tcp)) = tokio::time::timeout(
+                            Duration::from_secs(4),
+                            TcpStream::connect(SocketAddr::new(ip, port)),
+                        )
+                        .await
+                        {
+                            *self.telemetry.active_strategy.write() =
+                                "WS Fallback -> Direct Desync".to_string();
+                            return Ok(TransportStream::Direct(DesyncTcpStream::new(tcp, strategy)));
+                        }
+                    }
+                    return Err(ws_err);
+                }
+                Err(ws_err) => return Err(ws_err),
+            }
+        }
+
+        let is_datadome_host = {
+            let h = host.to_ascii_lowercase();
+            h == "captcha-delivery.com"
+                || h.ends_with(".captcha-delivery.com")
+                || h == "datadome.co"
+                || h.ends_with(".datadome.co")
+        };
+        if cfg.mode == NetMode::AutoAntiBlock
+            && let Some(proxy_url) = self.fallback_proxy("https")
+            && (self.prefers_proxy(host)
+                || (is_datadome_host && self.prefers_proxy("api-v2.soundcloud.com")))
+            && let Ok(Ok(stream)) = tokio::time::timeout(
+                timeout,
+                connect_via_upstream_proxy(&proxy_url, host, port, &self.tls_h1),
+            )
+            .await
+        {
+            *self.telemetry.active_strategy.write() = "Fallback Proxy".to_string();
+            return Ok(stream);
         }
 
         let group = HostGroup::from_host(host);
@@ -1360,7 +2047,7 @@ impl NetClient {
             None
         };
 
-        let mut direct_err = None;
+        let direct_err;
         match self.resolve_candidate_ips(host, &cfg).await {
             Ok(mut ips) => {
                 if let Some(pip) = preferred_ip
@@ -1371,25 +2058,54 @@ impl NetClient {
                     ips.insert(0, pip);
                 }
 
-                for ip in ips.into_iter().take(6) {
-                    match tokio::time::timeout(
-                        Duration::from_secs(4),
-                        TcpStream::connect(SocketAddr::new(ip, port)),
-                    )
-                    .await
-                    {
-                        Ok(Ok(tcp)) => {
-                            return Ok(TransportStream::Direct(DesyncTcpStream::new(tcp, strategy)));
-                        }
-                        Ok(Err(e)) => direct_err = Some(anyhow!("TCP {ip}:{port} -> {e}")),
-                        Err(_) => direct_err = Some(anyhow!("TCP timeout {ip}:{port}")),
+                let delay_scale = self
+                    .strategy_delay_scale
+                    .lock()
+                    .get(&(group, strategy))
+                    .copied()
+                    .unwrap_or(1);
+                // Parallel staggered Happy-Eyeballs TCP race across up to 6 candidates (300ms stagger, ~6s budget).
+                match connect_tcp_happy_eyeballs(
+                    &ips[..ips.len().min(6)],
+                    port,
+                    Duration::from_millis(300),
+                    Duration::from_millis(3200),
+                    Duration::from_secs(6),
+                )
+                .await
+                {
+                    Ok(tcp) => {
+                        return Ok(TransportStream::Direct(
+                            DesyncTcpStream::new_with_delay_scale(
+                                tcp,
+                                strategy,
+                                delay_scale,
+                            ),
+                        ));
                     }
+                    Err(e) => direct_err = Some(e),
                 }
             }
             Err(e) => direct_err = Some(e),
         }
 
-        // In AutoAntiBlock mode, fall back to user-configured backup proxy if direct TCP failed.
+        // In AutoAntiBlock mode, fall back to configured WS proxy pool or backup HTTP/SOCKS5 proxy if direct TCP failed.
+        if cfg.mode == NetMode::AutoAntiBlock
+            && let Some(ws_pool) = cfg
+                .ws_proxy
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            && let Ok(Ok(stream)) = tokio::time::timeout(
+                timeout,
+                self.connect_via_ws_pool(ws_pool, host, port, &cfg),
+            )
+            .await
+        {
+            *self.telemetry.active_strategy.write() = "Fallback WS Proxy".to_string();
+            return Ok(stream);
+        }
+
         if cfg.mode == NetMode::AutoAntiBlock
             && let Some(proxy_url) = cfg
                 .upstream_proxy
@@ -1399,7 +2115,7 @@ impl NetClient {
         {
             match tokio::time::timeout(
                 timeout,
-                connect_via_upstream_proxy(proxy_url, host, port, &self.tls),
+                connect_via_upstream_proxy(proxy_url, host, port, &self.tls_h1),
             )
             .await
             {
@@ -1425,6 +2141,103 @@ impl NetClient {
         Err(direct_err.unwrap_or_else(|| anyhow!("Failed to connect to {host}:{port}")))
     }
 
+    async fn connect_via_ws_pool(
+        &self,
+        raw_pool: &str,
+        host: &str,
+        port: u16,
+        cfg: &NetConfig,
+    ) -> Result<TransportStream> {
+        let mut endpoints = crate::proxy_tunnel::parse_ws_proxy_pool(raw_pool);
+        if endpoints.is_empty() {
+            return Err(anyhow!("WS proxy pool is empty"));
+        }
+        // Rank previously working WS endpoints by lowest latency, pushing recently failed ones to the back.
+        {
+            let health = self.ws_health.read();
+            endpoints.sort_by_key(|ep| match health.get(ep) {
+                Some(&(ms, ts, true)) if ts.elapsed() < Duration::from_secs(600) => (0u8, ms),
+                None => (1u8, 0),
+                Some(&(_, ts, false)) if ts.elapsed() < Duration::from_secs(120) => (2u8, u64::MAX),
+                Some(_) => (1u8, 0),
+            });
+        }
+        let mut last_err = None;
+        for ws_url in &endpoints {
+            let start = Instant::now();
+            // Try direct WS connect first, then (if wss:// failed and desync/DoH enabled) connect
+            // the outer TCP stream through DesyncTcpStream + DoH to evade relay SNI blocking.
+            match crate::proxy_tunnel::connect_via_ws_proxy(ws_url, host, port).await {
+                Ok(tunnel) => {
+                    let ms = start.elapsed().as_millis().max(1) as u64;
+                    self.ws_health
+                        .write()
+                        .insert(ws_url.clone(), (ms, Instant::now(), true));
+                    return Ok(TransportStream::WsTunnel(tunnel));
+                }
+                Err(err) => {
+                    tracing::debug!("WS direct connect failed ({ws_url}): {err:#}");
+                    if let Ok(parsed) = Url::parse(ws_url)
+                        && parsed.scheme() == "wss"
+                        && let Some(proxy_host) = parsed.host_str()
+                    {
+                        let proxy_port = parsed.port_or_known_default().unwrap_or(443);
+                        let strategy = if cfg.desync == DesyncStrategy::Auto {
+                            DesyncStrategy::TlsKeyShareSplit
+                        } else {
+                            cfg.desync
+                        };
+                        if strategy != DesyncStrategy::Disabled
+                            && let Ok(ips) = self
+                                .doh
+                                .resolve_with_custom(
+                                    proxy_host,
+                                    cfg.use_doh,
+                                    strategy,
+                                    cfg.custom_doh_url.as_deref(),
+                                )
+                                .await
+                        {
+                            for ip in ips.into_iter().take(3) {
+                                if let Ok(Ok(tcp)) = tokio::time::timeout(
+                                    Duration::from_secs(4),
+                                    TcpStream::connect(SocketAddr::new(ip, proxy_port)),
+                                )
+                                .await
+                                {
+                                    let wrapped = DesyncTcpStream::new(tcp, strategy);
+                                    if let Ok(tunnel) =
+                                        crate::proxy_tunnel::connect_via_ws_proxy_on_stream(
+                                            ws_url,
+                                            host,
+                                            port,
+                                            wrapped,
+                                            self.tls_config_h1.clone(),
+                                        )
+                                        .await
+                                    {
+                                        let ms = start.elapsed().as_millis().max(1) as u64;
+                                        self.ws_health
+                                            .write()
+                                            .insert(ws_url.clone(), (ms, Instant::now(), true));
+                                        *self.telemetry.active_strategy.write() =
+                                            "WS Proxy + DoH/SNI Desync".to_string();
+                                        return Ok(TransportStream::WsTunnelDesync(Box::new(tunnel)));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    self.ws_health
+                        .write()
+                        .insert(ws_url.clone(), (u64::MAX, Instant::now(), false));
+                    last_err = Some(err);
+                }
+            }
+        }
+        Err(last_err.unwrap_or_else(|| anyhow!("All WS proxy endpoints failed")))
+    }
+
     async fn try_single_tls(
         tls: TlsConnector,
         ip: IpAddr,
@@ -1432,6 +2245,7 @@ impl NetClient {
         host: String,
         strategy: DesyncStrategy,
         timeout_ms: u64,
+        delay_scale: u32,
     ) -> Result<(tokio_rustls::client::TlsStream<TransportStream>, u64)> {
         let start = Instant::now();
         let tcp = tokio::time::timeout(
@@ -1442,7 +2256,11 @@ impl NetClient {
         .map_err(|_| anyhow!("TCP timeout {ip}:{port}"))?
         .map_err(|e| anyhow!("TCP error {ip}:{port}: {e}"))?;
 
-        let wrapped = TransportStream::Direct(DesyncTcpStream::new(tcp, strategy));
+        let wrapped = TransportStream::Direct(DesyncTcpStream::new_with_delay_scale(
+            tcp,
+            strategy,
+            delay_scale,
+        ));
         let sni = ServerName::try_from(host.clone())
             .map_err(|_| anyhow!("Invalid SNI hostname: {host}"))?;
         let stream =
@@ -1459,22 +2277,47 @@ impl NetClient {
         if scheme != "https" || config.mode != NetMode::AutoAntiBlock {
             return None;
         }
-        config.upstream_proxy.as_deref().map(str::trim).filter(|proxy| !proxy.is_empty()).map(str::to_owned)
+        config
+            .upstream_proxy
+            .as_deref()
+            .map(str::trim)
+            .filter(|proxy| !proxy.is_empty())
+            .map(str::to_owned)
     }
 
     fn prefers_proxy(&self, host: &str) -> bool {
-        self.working_proxies.read().get(host)
+        let key = host.to_ascii_lowercase();
+        self.working_proxies
+            .read()
+            .get(&key)
             .is_some_and(|used| used.elapsed() < Duration::from_secs(600))
+    }
+
+    fn request_route_plan(
+        &self,
+        scheme: &str,
+        host: &str,
+        method: &Method,
+    ) -> (usize, Option<String>, bool) {
+        let max_attempts = if matches!(method, &Method::GET | &Method::HEAD) {
+            2
+        } else {
+            1
+        };
+        let proxy = self.fallback_proxy(scheme);
+        let proxy_first = proxy.is_some() && self.prefers_proxy(host);
+        (max_attempts, proxy, proxy_first)
     }
 
     fn remember_proxy(&self, host: &str, proxy: &str) {
         if self.fallback_proxy("https").as_deref() != Some(proxy) {
             return;
         }
+        let key = host.to_ascii_lowercase();
         let mut routes = self.working_proxies.write();
         routes.retain(|_, used| used.elapsed() < Duration::from_secs(600));
         if routes.len() < 128 {
-            routes.insert(host.to_owned(), Instant::now());
+            routes.insert(key, Instant::now());
         }
     }
 
@@ -1488,7 +2331,7 @@ impl NetClient {
         let start = Instant::now();
         let transport = tokio::time::timeout(
             timeout,
-            connect_via_upstream_proxy(proxy_url, host, port, &self.tls),
+            connect_via_upstream_proxy(proxy_url, host, port, &self.tls_h1),
         )
         .await
         .context("Proxy connect timeout")??;
@@ -1517,7 +2360,11 @@ impl NetClient {
         host: &str,
         port: u16,
     ) -> std::result::Result<
-        (tokio_rustls::client::TlsStream<TransportStream>, String, u32),
+        (
+            tokio_rustls::client::TlsStream<TransportStream>,
+            String,
+            u32,
+        ),
         (anyhow::Error, String, u32, String),
     > {
         let cfg = self.config();
@@ -1527,6 +2374,8 @@ impl NetClient {
             let route_name = match cfg.mode {
                 NetMode::Direct => "Direct".to_string(),
                 NetMode::UpstreamProxy => "UpstreamProxy".to_string(),
+                NetMode::WsProxy => "WebSocketProxy".to_string(),
+                NetMode::MtprotoProxy => "MTProto (unsupported)".to_string(),
                 NetMode::AutoAntiBlock => unreachable!(),
             };
             let tcp = match self.connect_transport_tcp(host, port).await {
@@ -1580,8 +2429,12 @@ impl NetClient {
             Err(dns_err) => {
                 if let Some(ref proxy_url) = fallback_proxy {
                     let timeout = Duration::from_secs(cfg.timeout_secs.clamp(6, 15));
-                    match self.connect_via_proxy_tls(proxy_url, host, port, timeout).await {
+                    match self
+                        .connect_via_proxy_tls(proxy_url, host, port, timeout)
+                        .await
+                    {
                         Ok((stream, ms)) => {
+                            self.remember_proxy(host, proxy_url);
                             *self.telemetry.active_strategy.write() = "Fallback Proxy".to_string();
                             self.telemetry.edge_latency_ms.store(ms, Ordering::Relaxed);
                             self.telemetry.connected_ok.store(true, Ordering::Relaxed);
@@ -1628,17 +2481,33 @@ impl NetClient {
                 .unwrap_or(ips[0]);
             attempts_count += 1;
 
+            let fast_timeout_ms = if is_bootstrap {
+                tls_timeout_ms.max(4200)
+            } else {
+                2600
+            };
+            let fast_delay_scale = self
+                .strategy_delay_scale
+                .lock()
+                .get(&(group, eff_strat))
+                .copied()
+                .unwrap_or(1);
+
             match Self::try_single_tls(
                 self.tls.clone(),
                 fast_ip,
                 port,
                 host.to_string(),
                 eff_strat,
-                tls_timeout_ms.max(4200),
+                fast_timeout_ms,
+                fast_delay_scale,
             )
             .await
             {
                 Ok((stream, ms)) => {
+                    self.strategy_delay_scale
+                        .lock()
+                        .remove(&(group, eff_strat));
                     self.telemetry.edge_latency_ms.store(ms, Ordering::Relaxed);
                     return Ok((
                         stream,
@@ -1648,8 +2517,13 @@ impl NetClient {
                 }
                 Err(e) => {
                     let msg = e.to_string();
-                    *category_counts.entry(classify_network_error(&msg)).or_insert(0) += 1;
+                    *category_counts
+                        .entry(classify_network_error(&msg))
+                        .or_insert(0) += 1;
                     errors.push((eff_strat.title().to_string(), msg));
+                    self.strategy_delay_scale
+                        .lock()
+                        .insert((group, eff_strat), 2);
                 }
             }
             self.strategies.invalidate(group);
@@ -1675,25 +2549,21 @@ impl NetClient {
             v
         };
 
-        let mut pairs: Vec<(IpAddr, DesyncStrategy)> = Vec::new();
         let ip_slice = &ips[..ips.len().min(if is_bootstrap { 2 } else { 6 })];
-        for (s_idx, &strat) in strategies.iter().enumerate() {
-            let primary_ip = ip_slice[s_idx % ip_slice.len()];
-            pairs.push((primary_ip, strat));
-            if ip_slice.len() > 1 {
-                let alt_ip = ip_slice[(s_idx + 1) % ip_slice.len()];
-                if alt_ip != primary_ip {
-                    pairs.push((alt_ip, strat));
-                }
-            }
-        }
+        let pairs = build_probe_pairs(ip_slice, &strategies, AUTO_PROBE_RACE_CAP);
 
         let mut set = JoinSet::new();
-        for (ip, strat) in pairs.into_iter().take(12) {
+        for (ip, strat) in pairs {
             let tls = self.tls.clone();
             let h = host.to_string();
+            let scale = self
+                .strategy_delay_scale
+                .lock()
+                .get(&(group, strat))
+                .copied()
+                .unwrap_or(1);
             set.spawn(async move {
-                Self::try_single_tls(tls, ip, port, h, strat, tls_timeout_ms)
+                Self::try_single_tls(tls, ip, port, h, strat, tls_timeout_ms, scale)
                     .await
                     .map(|(stream, ms)| (stream, ip, strat, ms))
                     .map_err(|e| (strat, e))
@@ -1706,6 +2576,7 @@ impl NetClient {
                 Ok(Some(Ok(Ok((stream, ip, strat, ms))))) => {
                     attempts_count += 1;
                     set.abort_all();
+                    self.strategy_delay_scale.lock().remove(&(group, strat));
                     self.strategies.record(group, strat, Some(ip), ms);
                     if is_cf {
                         self.cf_pool.record_winner(EdgeProbeResult {
@@ -1731,7 +2602,9 @@ impl NetClient {
                 Ok(Some(Ok(Err((strat, e))))) => {
                     attempts_count += 1;
                     let msg = e.to_string();
-                    *category_counts.entry(classify_network_error(&msg)).or_insert(0) += 1;
+                    *category_counts
+                        .entry(classify_network_error(&msg))
+                        .or_insert(0) += 1;
                     errors.push((strat.title().to_string(), msg));
                 }
                 Ok(Some(Err(e))) => {
@@ -1758,8 +2631,12 @@ impl NetClient {
         if let Some(ref proxy_url) = fallback_proxy {
             attempts_count += 1;
             let timeout = Duration::from_secs(cfg.timeout_secs.clamp(6, 15));
-            match self.connect_via_proxy_tls(proxy_url, host, port, timeout).await {
+            match self
+                .connect_via_proxy_tls(proxy_url, host, port, timeout)
+                .await
+            {
                 Ok((stream, ms)) => {
+                    self.remember_proxy(host, proxy_url);
                     *self.telemetry.active_strategy.write() = "Fallback Proxy".to_string();
                     self.telemetry.edge_latency_ms.store(ms, Ordering::Relaxed);
                     self.telemetry.connected_ok.store(true, Ordering::Relaxed);
@@ -1770,7 +2647,9 @@ impl NetClient {
                 }
                 Err(pe) => {
                     let msg = format!("{pe:#}");
-                    *category_counts.entry(classify_network_error(&msg)).or_insert(0) += 1;
+                    *category_counts
+                        .entry(classify_network_error(&msg))
+                        .or_insert(0) += 1;
                     fallback_note = format!("резервный прокси не сработал: {msg}");
                 }
             }
@@ -1809,7 +2688,12 @@ impl NetClient {
         let err = anyhow!(
             "TLS для {host}:{port} не удался ({attempts_count} попыток за {elapsed_ms} мс; категории: {cats_summary}; {fallback_note}; первая: {first_err}; последняя: {last_err})"
         );
-        Err((err, format!("AutoAntiBlock ({cats_summary})"), attempts_count, primary_cat))
+        Err((
+            err,
+            format!("AutoAntiBlock ({cats_summary})"),
+            attempts_count,
+            primary_cat,
+        ))
     }
 
     pub async fn get_bytes(
@@ -1839,7 +2723,34 @@ impl NetClient {
         extra_headers: &[(&str, &str)],
         body: Option<Bytes>,
     ) -> Result<HttpResponse> {
+        self.request_inner(method, url_str, extra_headers, body, true)
+            .await
+    }
+
+    /// Sends a single HTTP request without following any `3xx` redirects (essential for
+    /// `POST`/`PUT`/`DELETE` mutations so credentials and bodies are never replayed or leaked).
+    pub async fn request_no_redirect(
+        &self,
+        method: Method,
+        url_str: &str,
+        extra_headers: &[(&str, &str)],
+        body: Option<Bytes>,
+    ) -> Result<HttpResponse> {
+        self.request_inner(method, url_str, extra_headers, body, false)
+            .await
+    }
+
+    async fn request_inner(
+        &self,
+        method: Method,
+        url_str: &str,
+        extra_headers: &[(&str, &str)],
+        body: Option<Bytes>,
+        allow_redirects: bool,
+    ) -> Result<HttpResponse> {
         let mut parsed = Url::parse(url_str).context("Invalid request URL")?;
+        let cookie_generation = self.sc_cookies.read().generation();
+        let mut allow_sc_cookies = true;
         let mut include_credentials = extra_headers
             .iter()
             .any(|(name, _)| credential_header(name));
@@ -1868,27 +2779,89 @@ impl NetClient {
                 Some(q) => format!("{}?{}", parsed.path(), q),
                 None => parsed.path().to_string(),
             };
+            let is_api_host = host.eq_ignore_ascii_case("api-v2.soundcloud.com")
+                || host.eq_ignore_ascii_case("api.soundcloud.com");
 
-            let build_req = || -> Result<Request<Full<Bytes>>> {
-                let mut req_builder = Request::builder()
-                    .method(method.clone())
-                    .uri(&path_and_query)
-                    .header(
+            let caller_ua = extra_headers
+                .iter()
+                .find(|(name, _)| name.eq_ignore_ascii_case("user-agent"))
+                .map(|(_, v)| (*v).to_string());
+            let effective_ua = caller_ua.unwrap_or_else(|| {
+                if scheme == "https" && crate::sc_cookies::is_soundcloud_domain(&host) {
+                    self.browser_user_agent
+                        .read()
+                        .clone()
+                        .unwrap_or_else(|| DEFAULT_USER_AGENT.to_string())
+                } else {
+                    DEFAULT_USER_AGENT.to_string()
+                }
+            });
+            let caller_has_accept = extra_headers
+                .iter()
+                .any(|(name, _)| name.eq_ignore_ascii_case("accept"));
+            let caller_has_accept_enc = extra_headers
+                .iter()
+                .any(|(name, _)| name.eq_ignore_ascii_case("accept-encoding"));
+            let caller_has_conn = extra_headers
+                .iter()
+                .any(|(name, _)| name.eq_ignore_ascii_case("connection"));
+            let caller_has_cookie = extra_headers
+                .iter()
+                .any(|(name, _)| name.eq_ignore_ascii_case("cookie"));
+
+            let sc_cookie_header = if allow_sc_cookies && !caller_has_cookie {
+                let jar = self.sc_cookies.read();
+                if jar.generation() == cookie_generation {
+                    if is_api_host {
+                        jar.api_header(&parsed)
+                    } else {
+                        jar.header(&parsed)
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+
+            let parsed_full_uri = parsed.as_str().to_string();
+            let build_req = |is_h2: bool| -> Result<Request<Full<Bytes>>> {
+                let mut req_builder = Request::builder().method(method.clone());
+                if is_h2 {
+                    req_builder = req_builder.uri(&parsed_full_uri);
+                } else {
+                    req_builder = req_builder.uri(&path_and_query).header(
                         "Host",
                         if (scheme == "https" && port == 443) || (scheme == "http" && port == 80) {
                             host.clone()
                         } else {
                             format!("{host}:{port}")
                         },
-                    )
-                    .header("User-Agent", DEFAULT_USER_AGENT)
-                    .header("Accept", "*/*")
-                    .header("Accept-Encoding", "gzip, deflate")
-                    .header("Connection", "keep-alive");
+                    );
+                }
+
+                req_builder = req_builder.header("User-Agent", &effective_ua);
+                if !caller_has_accept {
+                    req_builder = req_builder.header("Accept", "*/*");
+                }
+                if !caller_has_accept_enc {
+                    req_builder = req_builder.header("Accept-Encoding", "gzip, deflate, br");
+                }
+                if !is_h2 && !caller_has_conn {
+                    req_builder = req_builder.header("Connection", "keep-alive");
+                }
+                if let Some(ref cookie_header) = sc_cookie_header {
+                    req_builder = req_builder.header("Cookie", cookie_header);
+                }
 
                 for (k, v) in extra_headers {
                     if k.eq_ignore_ascii_case("proxy-authorization")
+                        || k.eq_ignore_ascii_case("user-agent")
+                        || k.eq_ignore_ascii_case("content-length")
                         || (credential_header(k) && !include_credentials)
+                        || (is_h2
+                            && (k.eq_ignore_ascii_case("connection")
+                                || k.eq_ignore_ascii_case("host")))
                     {
                         continue;
                     }
@@ -1914,80 +2887,148 @@ impl NetClient {
 
             let mut resp_opt = None;
             let mut last_err = None;
-            let max_attempts = if matches!(method, Method::GET | Method::HEAD) {
-                2
-            } else {
-                1
-            };
-            let proxy = (max_attempts > 1).then(|| self.fallback_proxy(scheme)).flatten();
-            let proxy_first = proxy.is_some() && self.prefers_proxy(&host);
-            for attempt in 0..max_attempts {
-                let use_proxy = if proxy_first { attempt == 0 } else { attempt > 0 };
-                let proxy_route = if use_proxy { proxy.as_deref() } else { None };
-                let retry_available = attempt + 1 < max_attempts;
-                let now = tokio::time::Instant::now();
-                let remaining = deadline.saturating_duration_since(now);
-                let attempt_deadline = if retry_available && remaining > Duration::from_secs(8) {
-                    // A route that stalls should leave time for a fresh connection.
-                    now + remaining.mul_f32(0.65)
-                } else {
-                    deadline
-                };
-                match tokio::time::timeout_at(
-                    attempt_deadline,
-                    self.execute_pooled(
-                        scheme,
+
+            // On Windows, route SoundCloud API mutations through native WinHTTP (Schannel TLS 1.3 + HTTP/2)
+            // over our lazy LocalBridge (~1-2 MB RAM) with seamless fallback to hyper HTTP/2 if pre-send init fails.
+            #[cfg(windows)]
+            if !allow_redirects && scheme == "https" && is_api_host {
+                let mut wh_headers: Vec<(String, String)> = Vec::with_capacity(extra_headers.len() + 3);
+                if !caller_has_accept {
+                    wh_headers.push(("Accept".to_string(), "*/*".to_string()));
+                }
+                if !caller_has_accept_enc {
+                    wh_headers.push(("Accept-Encoding".to_string(), "gzip, deflate, br".to_string()));
+                }
+                if let Some(ref cookie_header) = sc_cookie_header {
+                    wh_headers.push(("Cookie".to_string(), cookie_header.clone()));
+                }
+                for (k, v) in extra_headers {
+                    if k.eq_ignore_ascii_case("proxy-authorization")
+                        || k.eq_ignore_ascii_case("user-agent")
+                        || (credential_header(k) && !include_credentials)
+                    {
+                        continue;
+                    }
+                    wh_headers.push(((*k).to_string(), (*v).to_string()));
+                }
+                match self
+                    .try_winhttp_mutation(
+                        &method,
+                        &parsed,
                         &host,
                         port,
-                        &build_req,
-                        matches!(method, Method::GET | Method::HEAD),
-                        proxy_route,
-                    ),
-                )
-                .await
-                .unwrap_or_else(|_| Err(anyhow!("Network request deadline exceeded")))
+                        &effective_ua,
+                        wh_headers,
+                        body.clone(),
+                        deadline,
+                    )
+                    .await
                 {
-                    Ok(r) => {
-                        if retry_available
-                            && matches!(r.status, StatusCode::BAD_GATEWAY | StatusCode::SERVICE_UNAVAILABLE | StatusCode::GATEWAY_TIMEOUT)
-                        {
-                            self.pool.idle.lock().remove(&PoolKey {
-                                scheme: scheme.to_string(),
-                                host: host.to_ascii_lowercase(),
-                                port,
-                            });
-                            last_err = Some(anyhow!("Upstream gateway error: {}", r.status));
-                            continue;
-                        }
-                        if let Some(proxy) = proxy_route
-                            && (r.status.is_success() || r.status.is_redirection())
-                        {
-                            self.remember_proxy(&host, proxy);
-                        }
-                        resp_opt = Some(r);
-                        break;
+                    Ok(resp) => {
+                        resp_opt = Some(resp);
                     }
-                    Err(e) => {
+                    Err(crate::winhttp_mut::WinHttpError::AfterSend(err)) => {
                         self.telemetry.requests_err.fetch_add(1, Ordering::Relaxed);
+                        self.winhttp.invalidate_session();
                         if let Some(edge) = self.cf_pool.cached_edge()
                             && is_cloudfront_soundcloud_host(&host)
                         {
                             self.cf_pool.mark_bad(edge.ip);
                         }
                         self.strategies.invalidate(HostGroup::from_host(&host));
-                        if proxy_route.is_some() {
-                            self.working_proxies.write().remove(&host);
+                        return Err(err);
+                    }
+                    Err(crate::winhttp_mut::WinHttpError::InitBeforeSend(err)) => {
+                        self.winhttp.invalidate_session();
+                        tracing::debug!(
+                            "WinHTTP mutation init unavailable for {host}; falling back to hyper H2: {err:#}"
+                        );
+                    }
+                }
+            }
+
+            if resp_opt.is_none() {
+                let (max_attempts, proxy, proxy_first) =
+                    self.request_route_plan(scheme, &host, &method);
+                for attempt in 0..max_attempts {
+                    let use_proxy = if proxy_first {
+                        attempt == 0
+                    } else {
+                        attempt > 0
+                    };
+                    let proxy_route = if use_proxy { proxy.as_deref() } else { None };
+                    let retry_available = attempt + 1 < max_attempts;
+                    let now = tokio::time::Instant::now();
+                    let remaining = deadline.saturating_duration_since(now);
+                    let attempt_deadline = if retry_available && remaining > Duration::from_secs(8) {
+                        // A route that stalls should leave time for a fresh connection.
+                        now + remaining.mul_f32(0.65)
+                    } else {
+                        deadline
+                    };
+                    match tokio::time::timeout_at(
+                        attempt_deadline,
+                        self.execute_pooled(
+                            scheme,
+                            &host,
+                            port,
+                            &build_req,
+                            matches!(method, Method::GET | Method::HEAD),
+                            proxy_route,
+                        ),
+                    )
+                    .await
+                    .unwrap_or_else(|_| Err(anyhow!("Network request deadline exceeded")))
+                    {
+                        Ok(r) => {
+                            if retry_available
+                                && matches!(
+                                    r.status,
+                                    StatusCode::BAD_GATEWAY
+                                        | StatusCode::SERVICE_UNAVAILABLE
+                                        | StatusCode::GATEWAY_TIMEOUT
+                                )
+                            {
+                                self.pool.idle.lock().remove(&PoolKey {
+                                    scheme: scheme.to_string(),
+                                    host: host.to_ascii_lowercase(),
+                                    port,
+                                });
+                                last_err = Some(anyhow!("Upstream gateway error: {}", r.status));
+                                continue;
+                            }
+                            if let Some(proxy) = proxy_route
+                                && (r.status.is_success() || r.status.is_redirection())
+                            {
+                                self.remember_proxy(&host, proxy);
+                            }
+                            resp_opt = Some(r);
+                            break;
                         }
-                        last_err = Some(e);
-                        if retry_available {
-                            // Stagger retries from concurrent callers without retrying mutations.
-                            let jitter = DOWNLOAD_SEQUENCE.fetch_add(1, Ordering::Relaxed) % 151;
-                            tokio::time::timeout_at(
-                                deadline,
-                                tokio::time::sleep(Duration::from_millis(150 + jitter)),
-                            )
-                            .await
-                            .context("Network request deadline exceeded during retry")?;
+                        Err(e) => {
+                            self.telemetry.requests_err.fetch_add(1, Ordering::Relaxed);
+                            if let Some(edge) = self.cf_pool.cached_edge()
+                                && is_cloudfront_soundcloud_host(&host)
+                            {
+                                self.cf_pool.mark_bad(edge.ip);
+                            }
+                            self.strategies.invalidate(HostGroup::from_host(&host));
+                            if proxy_route.is_some() {
+                                self.working_proxies
+                                    .write()
+                                    .remove(&host.to_ascii_lowercase());
+                            }
+                            last_err = Some(e);
+                            if retry_available {
+                                // Stagger retries from concurrent callers without retrying mutations.
+                                let jitter = DOWNLOAD_SEQUENCE.fetch_add(1, Ordering::Relaxed) % 151;
+                                tokio::time::timeout_at(
+                                    deadline,
+                                    tokio::time::sleep(Duration::from_millis(150 + jitter)),
+                                )
+                                .await
+                                .context("Network request deadline exceeded during retry")?;
+                            }
                         }
                     }
                 }
@@ -1997,7 +3038,26 @@ impl NetClient {
                 None => return Err(last_err.unwrap()),
             };
 
-            if body.is_none()
+            // Set-Cookie and X-Set-Cookie also apply to redirect responses, before following Location.
+            // Never let a DataDome error response overwrite a working `datadome` cookie with an unsolved challenge token.
+            if allow_sc_cookies {
+                let is_datadome_reject = !resp.status.is_success()
+                    && (resp.headers.contains_key("x-datadome")
+                        || resp.headers.contains_key("x-dd-b"));
+                let mut jar = self.sc_cookies.write();
+                if jar.generation() == cookie_generation {
+                    for header_name in ["set-cookie", "x-set-cookie"] {
+                        for value in resp.headers.get_all(header_name) {
+                            if let Ok(raw) = value.to_str() {
+                                jar.store_response_filtered(&parsed, raw, is_datadome_reject);
+                            }
+                        }
+                    }
+                }
+            }
+
+            if allow_redirects
+                && body.is_none()
                 && matches!(method, Method::GET | Method::HEAD)
                 && matches!(
                     resp.status,
@@ -2015,6 +3075,7 @@ impl NetClient {
                 }
                 if next.origin() != parsed.origin() {
                     include_credentials = false;
+                    allow_sc_cookies = false;
                     if redirect_has_api_secret(&next) {
                         return Err(anyhow!("Refusing to forward an API secret across origins"));
                     }
@@ -2102,24 +3163,36 @@ impl NetClient {
                 async move {
                     tokio::time::timeout_at(deadline, async {
                         let mut sender = match proxy {
-                            Some(ref proxy) => self.open_backup_connection(&host, port, proxy).await?,
-                            None => self.open_http1_connection(scheme, &host, port).await?,
+                            Some(ref proxy) => {
+                                self.open_backup_http1_connection(&host, port, proxy).await?
+                            }
+                            None => self.open_http1_only_connection(scheme, &host, port).await?,
                         };
                         Ok::<_, anyhow::Error>(sender.send_request(request).await?)
-                    }).await.context("Download response timeout")?
+                    })
+                    .await
+                    .context("Download response timeout")?
                 }
             };
             let first = send(first_proxy.map(str::to_owned), first_deadline).await;
-            let retry = proxy.is_some() && match &first {
-                Err(_) => true,
-                Ok(response) => matches!(response.status(),
-                    StatusCode::BAD_GATEWAY | StatusCode::SERVICE_UNAVAILABLE | StatusCode::GATEWAY_TIMEOUT),
-            };
+            let retry = proxy.is_some()
+                && match &first {
+                    Err(_) => true,
+                    Ok(response) => matches!(
+                        response.status(),
+                        StatusCode::BAD_GATEWAY
+                            | StatusCode::SERVICE_UNAVAILABLE
+                            | StatusCode::GATEWAY_TIMEOUT
+                    ),
+                };
             let (response, used_proxy) = if retry {
                 if proxy_first {
                     self.working_proxies.write().remove(&host);
                 }
-                (send(second_proxy.map(str::to_owned), header_deadline).await?, second_proxy)
+                (
+                    send(second_proxy.map(str::to_owned), header_deadline).await?,
+                    second_proxy,
+                )
             } else {
                 (first?, first_proxy)
             };
@@ -2221,19 +3294,79 @@ impl NetClient {
         Err(anyhow!("Too many download redirects"))
     }
 
+    #[cfg(windows)]
+    #[allow(clippy::too_many_arguments)]
+    async fn try_winhttp_mutation(
+        &self,
+        method: &Method,
+        url: &Url,
+        host: &str,
+        port: u16,
+        user_agent: &str,
+        headers: Vec<(String, String)>,
+        body: Option<Bytes>,
+        deadline: tokio::time::Instant,
+    ) -> std::result::Result<HttpResponse, crate::winhttp_mut::WinHttpError> {
+        let bridge = self
+            .mutation_bridge
+            .get_or_try_init(|| async {
+                crate::bridge::start_local_bridge_weak(self.self_weak.clone(), 0).await
+            })
+            .await
+            .map_err(crate::winhttp_mut::WinHttpError::InitBeforeSend)?;
+
+        if port == 443 {
+            let _ = tokio::time::timeout(
+                Duration::from_secs(4),
+                self.ensure_strategy_for_host(host, port),
+            )
+            .await;
+        }
+
+        let proxy_addr = format!("127.0.0.1:{}", bridge.port);
+        let timeout_ms = (self.config().timeout_secs.clamp(5, 30) * 1000) as i32;
+        let winhttp = self.winhttp.clone();
+        let method = method.clone();
+        let url = url.clone();
+        let ua = user_agent.to_string();
+
+        let join = tokio::task::spawn_blocking(move || {
+            winhttp.send_no_redirect_blocking(
+                &method,
+                &url,
+                &ua,
+                &headers,
+                body.as_deref(),
+                Some(&proxy_addr),
+                timeout_ms,
+            )
+        });
+
+        match tokio::time::timeout_at(deadline, join).await {
+            Ok(Ok(res)) => res,
+            Ok(Err(join_err)) => Err(crate::winhttp_mut::WinHttpError::AfterSend(anyhow!(
+                "WinHTTP worker join error: {join_err}"
+            ))),
+            Err(_) => Err(crate::winhttp_mut::WinHttpError::AfterSend(anyhow!(
+                "WinHTTP mutation deadline exceeded"
+            ))),
+        }
+    }
+
     async fn execute_pooled(
         &self,
         scheme: &str,
         host: &str,
         port: u16,
-        build_req: &(dyn Fn() -> Result<Request<Full<Bytes>>> + Send + Sync),
+        build_req: &(dyn Fn(bool) -> Result<Request<Full<Bytes>>> + Send + Sync),
         may_retry: bool,
         proxy: Option<&str>,
     ) -> Result<HttpResponse> {
         if let Some(proxy) = proxy {
             let sender = self.open_backup_connection(host, port, proxy).await?;
+            let req = build_req(sender.is_h2())?;
             // Keep configured proxy traffic out of the direct connection pool.
-            return self.send_on_connection(sender, build_req()?, None).await;
+            return self.send_on_connection(sender, req, None, false).await;
         }
         let key = PoolKey {
             scheme: scheme.to_string(),
@@ -2241,42 +3374,128 @@ impl NetClient {
             port,
         };
 
-        if let Some((pool_gen, sender)) = self.pool.take(&key) {
-            let req = build_req()?;
-            match self.send_on_connection(sender, req, Some((&key, pool_gen))).await {
+        if let Some((pool_gen, sender, already_in_pool)) = self.pool.take(&key) {
+            let req = build_req(sender.is_h2())?;
+            match self
+                .send_on_connection(sender, req, Some((&key, pool_gen)), already_in_pool)
+                .await
+            {
                 Ok(resp) => {
                     self.telemetry.pool_hits.fetch_add(1, Ordering::Relaxed);
                     return Ok(resp);
                 }
-                Err(error) if !may_retry => return Err(error),
-                Err(_) => {}
+                Err(error) => {
+                    if already_in_pool {
+                        self.pool.prune_closed(&key);
+                    }
+                    if !may_retry {
+                        return Err(error);
+                    }
+                }
             }
         }
 
         let pool_gen = self.pool.generation();
-        let sender = self.open_http1_connection(scheme, host, port).await?;
-        let req = build_req()?;
-        self.send_on_connection(sender, req, Some((&key, pool_gen))).await
+        let sender = self.open_http_connection(scheme, host, port).await?;
+        let req = build_req(sender.is_h2())?;
+        self.send_on_connection(sender, req, Some((&key, pool_gen)), false)
+            .await
+    }
+
+    async fn handshake_tls_sender(
+        tls_stream: tokio_rustls::client::TlsStream<TransportStream>,
+    ) -> Result<PooledSender> {
+        let negotiated_h2 = tls_stream.get_ref().1.alpn_protocol() == Some(b"h2");
+        if negotiated_h2 {
+            let (sender, conn) = http2::Builder::new(TokioExecutor::new())
+                .adaptive_window(true)
+                .handshake(TokioIo::new(tls_stream))
+                .await?;
+            tokio::spawn(async move {
+                let _ = conn.await;
+            });
+            Ok(PooledSender::Http2(sender))
+        } else {
+            let (sender, conn) = http1::handshake(TokioIo::new(tls_stream)).await?;
+            tokio::spawn(async move {
+                let _ = conn.await;
+            });
+            Ok(PooledSender::Http1(sender))
+        }
     }
 
     async fn open_backup_connection(
-        &self, host: &str, port: u16, proxy: &str,
+        &self,
+        host: &str,
+        port: u16,
+        proxy: &str,
+    ) -> Result<PooledSender> {
+        let timeout = Duration::from_secs(self.config.read().timeout_secs.clamp(6, 15));
+        let (tls, _) = self
+            .connect_via_proxy_tls(proxy, host, port, timeout)
+            .await?;
+        Self::handshake_tls_sender(tls).await
+    }
+
+    async fn open_backup_http1_connection(
+        &self,
+        host: &str,
+        port: u16,
+        proxy: &str,
     ) -> Result<http1::SendRequest<Full<Bytes>>> {
         let timeout = Duration::from_secs(self.config.read().timeout_secs.clamp(6, 15));
-        let (tls, _) = self.connect_via_proxy_tls(proxy, host, port, timeout).await?;
+        let transport = tokio::time::timeout(
+            timeout,
+            connect_via_upstream_proxy(proxy, host, port, &self.tls_h1),
+        )
+        .await
+        .context("Proxy connect timeout")??;
+        let sni =
+            ServerName::try_from(host.to_string()).map_err(|_| anyhow!("Invalid SNI: {host}"))?;
+        let tls = tokio::time::timeout(timeout, self.tls_h1.connect(sni, transport))
+            .await
+            .context("TLS handshake timeout via proxy")?
+            .context("TLS handshake failed via proxy")?;
         let (sender, connection) = http1::handshake(TokioIo::new(tls)).await?;
-        tokio::spawn(async move { let _ = connection.await; });
+        tokio::spawn(async move {
+            let _ = connection.await;
+        });
         Ok(sender)
     }
 
-    async fn open_http1_connection(
+    async fn open_http_connection(
+        &self,
+        scheme: &str,
+        host: &str,
+        port: u16,
+    ) -> Result<PooledSender> {
+        if scheme == "https" {
+            let tls_stream = self.connect_and_tls(host, port).await?;
+            Self::handshake_tls_sender(tls_stream).await
+        } else {
+            let tcp = self.connect_transport_tcp(host, port).await?;
+            let (sender, conn) = http1::handshake(TokioIo::new(tcp)).await?;
+            tokio::spawn(async move {
+                let _ = conn.await;
+            });
+            Ok(PooledSender::Http1(sender))
+        }
+    }
+
+    async fn open_http1_only_connection(
         &self,
         scheme: &str,
         host: &str,
         port: u16,
     ) -> Result<http1::SendRequest<Full<Bytes>>> {
         if scheme == "https" {
-            let tls_stream = self.connect_and_tls(host, port).await?;
+            let tcp = self.connect_transport_tcp(host, port).await?;
+            let sni =
+                ServerName::try_from(host.to_string()).map_err(|_| anyhow!("Invalid SNI: {host}"))?;
+            let timeout = Duration::from_secs(self.config().timeout_secs.max(8));
+            let tls_stream = tokio::time::timeout(timeout, self.tls_h1.connect(sni, tcp))
+                .await
+                .context("Download TLS handshake timeout")??;
             let (sender, conn) = http1::handshake(TokioIo::new(tls_stream)).await?;
             tokio::spawn(async move {
                 let _ = conn.await;
@@ -2294,9 +3513,10 @@ impl NetClient {
 
     async fn send_on_connection(
         &self,
-        mut sender: http1::SendRequest<Full<Bytes>>,
+        mut sender: PooledSender,
         req: Request<Full<Bytes>>,
         key: Option<(&PoolKey, u64)>,
+        already_in_pool: bool,
     ) -> Result<HttpResponse> {
         let timeout = Duration::from_secs(self.config().timeout_secs.max(10));
         let resp = tokio::time::timeout(timeout, sender.send_request(req))
@@ -2332,13 +3552,16 @@ impl NetClient {
         .await
         .context("HTTP body read timeout")??;
 
-        let server_wants_close = headers
-            .get("connection")
-            .and_then(|v| v.to_str().ok())
-            .map(|v| v.to_ascii_lowercase().contains("close"))
-            .unwrap_or(false);
+        let server_wants_close = !sender.is_h2()
+            && headers
+                .get("connection")
+                .and_then(|v| v.to_str().ok())
+                .map(|v| v.to_ascii_lowercase().contains("close"))
+                .unwrap_or(false);
 
-        if !server_wants_close && sender.is_ready()
+        if !already_in_pool
+            && !server_wants_close
+            && sender.is_ready()
             && let Some((key, pool_gen)) = key
         {
             self.pool.put(pool_gen, key.clone(), sender);
@@ -2353,14 +3576,28 @@ impl NetClient {
     }
 }
 
-fn decode_content_encoding(headers: &HeaderMap, raw: Bytes) -> Result<Bytes> {
+pub(crate) fn decode_content_encoding(headers: &HeaderMap, raw: Bytes) -> Result<Bytes> {
+    if raw.is_empty() {
+        return Ok(raw);
+    }
     let enc = headers
         .get("content-encoding")
         .and_then(|v| v.to_str().ok())
         .unwrap_or("")
         .to_ascii_lowercase();
+    let has_encoding = |token: &str| enc.split(',').any(|part| part.trim() == token);
 
-    if enc.contains("gzip") {
+    if has_encoding("br") {
+        let decoder = brotli_decompressor::Decompressor::new(&raw[..], 4096);
+        let mut out = Vec::with_capacity(raw.len().saturating_mul(2).min(1024 * 1024));
+        let limit = (MAX_RESPONSE_BYTES + 1) as u64;
+        decoder.take(limit).read_to_end(&mut out)?;
+        anyhow::ensure!(
+            out.len() <= MAX_RESPONSE_BYTES,
+            "Brotli body exceeded decompressed safety cap"
+        );
+        Ok(Bytes::from(out))
+    } else if has_encoding("gzip") || has_encoding("x-gzip") {
         let decoder = GzDecoder::new(&raw[..]);
         let mut out = Vec::with_capacity(raw.len().saturating_mul(2).min(1024 * 1024));
         let limit = (MAX_RESPONSE_BYTES + 1) as u64;
@@ -2369,7 +3606,7 @@ fn decode_content_encoding(headers: &HeaderMap, raw: Bytes) -> Result<Bytes> {
             return Err(anyhow!("Gzip body exceeded decompressed safety cap"));
         }
         Ok(Bytes::from(out))
-    } else if enc.contains("deflate") {
+    } else if has_encoding("deflate") {
         let decoder = ZlibDecoder::new(&raw[..]);
         let mut out = Vec::with_capacity(raw.len().saturating_mul(2).min(1024 * 1024));
         let limit = (MAX_RESPONSE_BYTES + 1) as u64;
@@ -2540,10 +3777,9 @@ async fn connect_via_upstream_proxy(
         "https" => {
             let proxy_sni = ServerName::try_from(proxy_host.to_string())
                 .map_err(|_| anyhow!("Invalid HTTPS proxy hostname: {proxy_host}"))?;
-            let mut tls_stream = tls
-                .connect(proxy_sni, tcp)
-                .await
-                .with_context(|| format!("TLS handshake to HTTPS proxy {proxy_host}:{proxy_port} failed"))?;
+            let mut tls_stream = tls.connect(proxy_sni, tcp).await.with_context(|| {
+                format!("TLS handshake to HTTPS proxy {proxy_host}:{proxy_port} failed")
+            })?;
             http_connect_handshake(&mut tls_stream, &parsed, target_host, target_port).await?;
             Ok(TransportStream::TlsProxy(Box::new(tls_stream)))
         }
@@ -2555,5 +3791,127 @@ async fn connect_via_upstream_proxy(
             )))
         }
         other => Err(anyhow!("Unsupported proxy scheme: {other}")),
+    }
+}
+
+#[cfg(test)]
+mod bypass_upgrade_tests {
+    use super::*;
+
+    #[test]
+    fn validate_doh_url_accepts_clean_https_and_rejects_bad_urls() {
+        assert_eq!(
+            validate_doh_url("https://dns.adguard-dns.com/resolve").unwrap(),
+            "https://dns.adguard-dns.com/resolve"
+        );
+        assert_eq!(
+            validate_doh_url("  https://1.1.1.1/dns-query  ").unwrap(),
+            "https://1.1.1.1/dns-query"
+        );
+        assert!(validate_doh_url("").is_err());
+        assert!(validate_doh_url("http://1.1.1.1/dns-query").is_err());
+        assert!(validate_doh_url("https://user:pass@dns.example/dns-query").is_err());
+        assert!(validate_doh_url("https://dns.example/dns-query?name=a").is_err());
+        assert!(validate_doh_url("https://dns.example/dns-query#frag").is_err());
+    }
+
+    #[tokio::test]
+    async fn ensure_strategy_for_host_returns_immediately_when_cached_or_direct() {
+        let cfg = NetConfig {
+            mode: NetMode::Direct,
+            ..Default::default()
+        };
+        let net = NetClient::new(cfg);
+        net.ensure_strategy_for_host("soundcloud.com", 443).await;
+        assert!(net.strategies.get(HostGroup::Website).is_none());
+
+        let net_auto = NetClient::new(NetConfig::default());
+        net_auto.strategies.record(
+            HostGroup::Website,
+            DesyncStrategy::TlsKeyShareSplit,
+            Some("13.35.166.94".parse().unwrap()),
+            20,
+        );
+        net_auto.ensure_strategy_for_host("soundcloud.com", 443).await;
+        assert_eq!(
+            net_auto.strategies.get(HostGroup::Website).unwrap().strategy,
+            DesyncStrategy::TlsKeyShareSplit
+        );
+    }
+
+    #[tokio::test]
+    async fn ensure_strategy_for_host_single_flight_deduplicates_waiters() {
+        let net = NetClient::new(NetConfig::default());
+        let (tx, _rx) = watch::channel(false);
+        let tx = Arc::new(tx);
+        net.strategy_in_flight
+            .lock()
+            .insert(HostGroup::Website, tx.clone());
+        let net_waiter = net.clone();
+        let waiter = tokio::spawn(async move {
+            net_waiter.ensure_strategy_for_host("secure.soundcloud.com", 443).await;
+        });
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert!(!waiter.is_finished(), "waiter must block on in-flight HostGroup leader");
+        net.strategies.record(
+            HostGroup::Website,
+            DesyncStrategy::TlsSni1ByteRecord,
+            None,
+            15,
+        );
+        net.strategy_in_flight.lock().remove(&HostGroup::Website);
+        let _ = tx.send(true);
+        tokio::time::timeout(Duration::from_secs(2), waiter)
+            .await
+            .expect("waiter must resume once leader completes")
+            .unwrap();
+    }
+
+    #[test]
+    fn all_probe_candidates_primary_pairs_fit_within_race_cap() {
+        let ips: Vec<IpAddr> = vec![
+            "13.35.166.94".parse().unwrap(),
+            "18.65.229.80".parse().unwrap(),
+            "99.86.4.88".parse().unwrap(),
+        ];
+        let strats = DesyncStrategy::all_probe_candidates();
+        let pairs = build_probe_pairs(&ips, strats, AUTO_PROBE_RACE_CAP);
+        assert_eq!(pairs.len(), (strats.len() * 2).min(AUTO_PROBE_RACE_CAP));
+        for &strat in strats {
+            assert!(
+                pairs.iter().any(|&(_, s)| s == strat),
+                "strategy {strat:?} must not be truncated out of Auto-Probe race"
+            );
+        }
+        // Even with a tighter cap, primary pass ensures Disabled is still probed before duplicates.
+        let tight = build_probe_pairs(&ips, strats, strats.len());
+        assert!(tight.iter().any(|&(_, s)| s == DesyncStrategy::Disabled));
+    }
+
+    #[tokio::test]
+    async fn happy_eyeballs_connects_to_second_ip_without_waiting_full_timeout() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let accept_task = tokio::spawn(async move {
+            let _ = tokio::time::timeout(Duration::from_secs(3), listener.accept()).await;
+        });
+        // RFC 5737 TEST-NET-2 is non-routable and hangs/fails; healthy loopback follows immediately.
+        let ips: Vec<IpAddr> = vec![
+            "198.51.100.1".parse().unwrap(),
+            "127.0.0.1".parse().unwrap(),
+        ];
+        let start = Instant::now();
+        let stream = connect_tcp_happy_eyeballs(
+            &ips,
+            port,
+            Duration::from_millis(80),
+            Duration::from_secs(3),
+            Duration::from_secs(4),
+        )
+        .await
+        .expect("second IP should win Happy-Eyeballs race");
+        assert!(start.elapsed() < Duration::from_millis(1200));
+        drop(stream);
+        let _ = accept_task.await;
     }
 }

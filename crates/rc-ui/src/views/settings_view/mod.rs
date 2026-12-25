@@ -5,7 +5,7 @@ pub use diagnostics::render_diagnostics_card;
 use network::render_network_card;
 use previews::{draw_classic_preview, draw_glass_studio_preview};
 
-use crate::fonts::{font_regular, txt_bold, txt_med, txt_reg, txt_semi};
+use crate::fonts::{font_regular, font_semibold, txt_bold, txt_med, txt_reg, txt_semi};
 use crate::game_mode::{
     ALL_HOTKEY_ACTIONS, GameModeConfig, GlobalHotkeyAction, HotkeyBinding, egui_key_to_vk,
     flush_special_capture_keys, poll_special_capture_vk,
@@ -14,10 +14,12 @@ use crate::i18n::{LanguageSetting, init_language, list_custom_languages, loc, tr
 use crate::icons::{Icon, draw_brand_logo, draw_icon};
 use crate::images::ImageStore;
 use crate::kit::{
-    contrast_fg, help_badge, pill_btn, segmented_bar, sleek_slider, toggle_row,
-    toggle_row_with_help,
+    contrast_fg, help_badge, pill_btn, segmented_bar, segmented_bar_wrapped, sleek_slider,
+    toggle_row, toggle_row_with_help,
 };
-use crate::layout::{DockEdge, GlassBackgroundMode, GlassLayoutState, PanelKind};
+use crate::layout::{
+    DockEdge, GlassBackgroundMode, GlassLayoutState, LinkedCapsuleSide, PanelKind,
+};
 use crate::state::{CloseBehavior, DataHub, PerformanceProfile};
 use crate::theme::{
     ClassicVariant, CustomStudioConfig, SC_BG_DARK, SC_ORANGE, SC_SURFACE_DARK, UiMode,
@@ -27,8 +29,8 @@ use crate::views::studio_drawer::StudioDrawerState;
 use crate::widgets::draw_artwork;
 use crate::widgets_desktop::{DesktopWidgetsState, WidgetLayer};
 use egui::{
-    Align, Color32, CornerRadius, Frame, Layout, Margin, Pos2, Rect, ScrollArea, Sense, Stroke,
-    StrokeKind, TextEdit, Ui, Vec2,
+    Align, Color32, CornerRadius, CursorIcon, Frame, Layout, Margin, Pos2, Rect, ScrollArea, Sense,
+    Stroke, StrokeKind, TextEdit, Ui, Vec2,
 };
 use rc_audio::AudioEngine;
 use rc_net::{DesyncStrategy, NetMode};
@@ -238,16 +240,96 @@ pub fn render_settings_view(
                     .clicked()
                     {
                         theme.mode = UiMode::CustomGlassStudio;
-                        extras.glass_layout.background_mode = if frosted {
-                            GlassBackgroundMode::Wallpaper
+                        if frosted {
+                            extras.glass_layout.background_mode = GlassBackgroundMode::Wallpaper;
+                            theme.studio.dwm_backdrop = crate::theme::DwmBackdrop::Solid;
+                            hub.prefs.transparent_window = false;
                         } else {
-                            GlassBackgroundMode::AcrylicGlass
-                        };
-                        hub.prefs.transparent_window = !frosted;
+                            extras.glass_layout.background_mode = GlassBackgroundMode::AcrylicGlass;
+                            theme.studio.dwm_backdrop = crate::theme::DwmBackdrop::Acrylic;
+                            hub.prefs.transparent_window = true;
+                        }
                         hub.save_prefs();
                         extras.layout_dirty = true;
                         studio_drawer.fonts_dirty = true;
                         theme_changed = true;
+                    }
+                    ui.add_space(8.0);
+                    let mut linked_on = extras.glass_layout.linked_capsule.enabled;
+                    if toggle_row(
+                        ui,
+                        "settings_linked_capsule_enabled",
+                        loc(
+                            "Separate player capsule window",
+                            "Отдельное окно-капсула плеера",
+                        ),
+                        &mut linked_on,
+                        accent,
+                        text_primary,
+                    ) {
+                        extras.glass_layout.linked_capsule.enabled = linked_on;
+                        if linked_on {
+                            let p = extras.glass_layout.panel_mut(PanelKind::Player);
+                            p.detached = false;
+                            p.dynamic_island = false;
+                        }
+                        extras.layout_dirty = true;
+                    }
+                    if extras.glass_layout.linked_capsule.enabled {
+                        ui.add_space(6.0);
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(txt_reg(
+                                loc("Capsule side:", "Сторона капсулы:"),
+                                12.0,
+                                text_secondary,
+                            ));
+                            let mut side = extras.glass_layout.linked_capsule.side;
+                            if segmented_bar(
+                                ui,
+                                &mut side,
+                                &[
+                                    (LinkedCapsuleSide::Bottom, loc("▼ Bottom", "▼ Снизу")),
+                                    (LinkedCapsuleSide::Top, loc("▲ Top", "▲ Сверху")),
+                                    (LinkedCapsuleSide::Left, loc("◀ Left", "◀ Слева")),
+                                    (LinkedCapsuleSide::Right, loc("▶ Right", "▶ Справа")),
+                                ],
+                                seg_bg,
+                                seg_act,
+                                text_secondary,
+                                text_primary,
+                                7.0,
+                            ) {
+                                extras.glass_layout.linked_capsule.side = side;
+                                extras.glass_layout.linked_capsule.offset = [0.0, 0.0];
+                                extras.layout_dirty = true;
+                            }
+                            if extras.glass_layout.linked_capsule.offset != [0.0, 0.0]
+                                && pill_btn(
+                                    ui,
+                                    "settings_linked_capsule_reset_off",
+                                    loc("Reset", "Сбросить"),
+                                    None,
+                                    Vec2::new(0.0, 26.0),
+                                    seg_bg,
+                                    seg_act,
+                                    text_primary,
+                                    None,
+                                    7.0,
+                                )
+                                .clicked()
+                            {
+                                extras.glass_layout.linked_capsule.offset = [0.0, 0.0];
+                                extras.layout_dirty = true;
+                            }
+                        });
+                        ui.label(txt_reg(
+                            loc(
+                                "Drag by the ⋮⋮ grip to snap to any edge, or right-click the capsule. On Maximize it tucks neatly inside the edge.",
+                                "Перетаскивай за точки ⋮⋮ к любой стороне окна или жми ПКМ по капсуле. На весь экран капсула аккуратно заезжает внутрь края.",
+                            ),
+                            11.0,
+                            text_secondary,
+                        ));
                     }
                 });
                 ui.add_space(16.0);
@@ -265,11 +347,13 @@ pub fn render_settings_view(
                         ui.horizontal(|ui| {
                             ui.label(txt_bold(loc("Account", "Аккаунт"), 16.5, text_primary));
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                ui.label(txt_reg(
-                                    loc("DPAPI encrypted session", "Сессия зашифрована · Windows DPAPI"),
-                                    11.5,
-                                    text_secondary,
-                                ));
+                                let backend = rc_core::dpapi::active_secret_backend();
+                                let label = if crate::i18n::is_russian() {
+                                    format!("Сессия защищена · {}", backend.label_ru())
+                                } else {
+                                    format!("Session protected · {}", backend.label_en())
+                                };
+                                ui.label(txt_reg(label, 11.5, text_secondary));
                                 let (ir, _) = ui.allocate_exact_size(Vec2::splat(14.0), Sense::hover());
                                 draw_icon(ui.painter(), ir, Icon::Shield, Color32::WHITE);
                             });
@@ -407,6 +491,26 @@ pub fn render_settings_view(
                                         }
                                         if pill_btn(
                                             ui,
+                                            "reset_browser_profile_acc_btn",
+                                            loc("Reset browser profile", "Сбросить профиль"),
+                                            Some(Icon::Trash),
+                                            Vec2::new(152.0, 32.0),
+                                            seg_bg,
+                                            seg_act,
+                                            text_secondary,
+                                            None,
+                                            8.0,
+                                        )
+                                        .on_hover_text(loc(
+                                            "Clears saved Google / Apple / SoundCloud cookies in the sign-in browser profile",
+                                            "Сбрасывает сохранённые сессии Google / Apple / SoundCloud в профиле входа",
+                                        ))
+                                        .clicked()
+                                        {
+                                            hub.reset_browser_signin_profile();
+                                        }
+                                        if pill_btn(
+                                            ui,
                                             "logout_btn",
                                             loc("Sign Out", "Выйти"),
                                             None,
@@ -531,7 +635,13 @@ pub fn render_settings_view(
                                 ui.label(txt_bold("Custom", 16.0, text_primary));
                                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                     ui.label(txt_med(
-                                        if is_custom { loc("Active", "Активен") } else { "DX12 Glass" },
+                                        if is_custom {
+                                            loc("Active", "Активен")
+                                        } else if cfg!(target_os = "windows") {
+                                            "DX12 Glass"
+                                        } else {
+                                            "GPU Glass"
+                                        },
                                         11.5,
                                         if is_custom { SC_ORANGE } else { text_secondary },
                                     ));
@@ -569,6 +679,12 @@ pub fn render_settings_view(
                                     {
                                         theme.mode = UiMode::CustomGlassStudio;
                                         theme.studio = pr;
+                                        extras
+                                            .glass_layout
+                                            .sync_background_mode_for_backdrop(
+                                                theme.studio.dwm_backdrop,
+                                            );
+                                        extras.layout_dirty = true;
                                         studio_drawer.fonts_dirty = true;
                                         theme_changed = true;
                                     }
@@ -762,10 +878,17 @@ pub fn render_settings_view(
                                 help_badge(
                                     ui,
                                     "gm_help",
-                                    loc(
-                                        "Reduces UI to 15 FPS, stops GPU shader/FFT, enables Windows EcoQoS, and keeps global hotkeys working inside games.",
-                                        "Снижает FPS в фоне до 15, отключает шейдеры/спектр, включает EcoQoS и оставляет глобальные хоткеи прямо в играх.",
-                                    ),
+                                    if cfg!(target_os = "windows") {
+                                        loc(
+                                            "Reduces UI to 15 FPS, stops GPU shader/FFT, enables Windows EcoQoS, and keeps global hotkeys working inside games.",
+                                            "Снижает FPS в фоне до 15, отключает шейдеры/спектр, включает EcoQoS и оставляет глобальные хоткеи прямо в играх.",
+                                        )
+                                    } else {
+                                        loc(
+                                            "Reduces UI to 15 FPS, stops GPU shader/FFT, lowers background CPU priority, and keeps shortcuts working inside games.",
+                                            "Снижает FPS в фоне до 15, отключает шейдеры/спектр, понижает фоновый приоритет CPU и оставляет горячие клавиши в играх.",
+                                        )
+                                    },
                                 );
                                 if extras.game_mode_active {
                                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -1097,14 +1220,29 @@ pub fn render_settings_view(
                         .show(ui, |ui| {
                             ui.set_min_width(ui.available_width());
                             ui.horizontal(|ui| {
-                                ui.label(txt_semi(loc("Audio & Windows Behavior", "Аудиовыход и система Windows"), 14.5, text_primary));
+                                ui.label(txt_semi(
+                                    if cfg!(target_os = "windows") {
+                                        loc("Audio & Windows Behavior", "Аудиовыход и система Windows")
+                                    } else {
+                                        loc("Audio & System Behavior", "Аудиовыход и система")
+                                    },
+                                    14.5,
+                                    text_primary,
+                                ));
                                 help_badge(
                                     ui,
                                     "sys_aud_help",
-                                    loc(
-                                        "Hot-swaps Bluetooth/USB DACs automatically, configures X close button behavior & Windows autostart.",
-                                        "Автоматически подхватывает переключение Bluetooth/USB-наушников, настраивает кнопку закрытия ✕ и автозапуск с Windows.",
-                                    ),
+                                    if cfg!(target_os = "windows") {
+                                        loc(
+                                            "Hot-swaps Bluetooth/USB DACs automatically, configures X close button behavior & Windows autostart.",
+                                            "Автоматически подхватывает переключение Bluetooth/USB-наушников, настраивает кнопку закрытия ✕ и автозапуск с Windows.",
+                                        )
+                                    } else {
+                                        loc(
+                                            "Hot-swaps Bluetooth/USB DACs automatically, configures X close button behavior & system autostart.",
+                                            "Автоматически подхватывает переключение Bluetooth/USB-наушников, настраивает кнопку закрытия ✕ и автозапуск с системой.",
+                                        )
+                                    },
                                 );
                             });
                             ui.add_space(10.0);
@@ -1123,7 +1261,11 @@ pub fn render_settings_view(
                                     format!(
                                         "{}: {dev} ({})",
                                         loc("Active output", "Активный вывод"),
-                                        loc("fallback to Windows default", "запасное устройство Windows")
+                                        if cfg!(target_os = "windows") {
+                                            loc("fallback to Windows default", "запасное устройство Windows")
+                                        } else {
+                                            loc("fallback to system default", "системное устройство по умолчанию")
+                                        }
                                     ),
                                     Color32::from_rgb(245, 180, 65),
                                 ),
@@ -1132,7 +1274,12 @@ pub fn render_settings_view(
                                     Color32::from_rgb(52, 211, 153),
                                 ),
                                 (None, _, rc_audio::AudioDeviceHealth::NoOutputDevice) => (
-                                    loc("No active Windows audio output device found", "Аудиоустройство Windows не найдено").to_string(),
+                                    if cfg!(target_os = "windows") {
+                                        loc("No active Windows audio output device found", "Аудиоустройство Windows не найдено")
+                                    } else {
+                                        loc("No active system audio output device found", "Активное аудиоустройство не найдено")
+                                    }
+                                    .to_string(),
                                     Color32::from_rgb(248, 113, 113),
                                 ),
                                 (None, _, rc_audio::AudioDeviceHealth::StreamError(e)) => (
@@ -1336,16 +1483,7 @@ pub fn render_settings_view(
                             }
 
                             ui.add_space(8.0);
-                            if toggle_row(
-                                ui,
-                                "linked_player_setting",
-                                loc("Floating player follows the window", "Плавающий плеер следует за окном"),
-                                &mut hub.prefs.linked_player,
-                                accent,
-                                text_primary,
-                            ) {
-                                hub.save_prefs();
-                            }
+                            ui.label(txt_reg(loc("Player controls are part of the main window", "Плеер встроен в основное окно"), 11.5, text_secondary));
 
                             // Live Performance HUD (RAM + GPU texture count + instant RAM flush)
                             ui.add_space(10.0);
@@ -1361,12 +1499,6 @@ pub fn render_settings_view(
                                     format!("{label} · {:.1} MiB", memory.mib)
                                 },
                             );
-                            #[cfg(feature = "local-asr")]
-                            if let Some(memory) = rc_asr::running_whisper_pid()
-                                .and_then(|pid| sampled_ram(ui.ctx(), Some(pid)))
-                            {
-                                ui.label(txt_med(format!("Whisper · {:.1} MiB", memory.mib), 11.5, text_secondary));
-                            }
                             let (tex_cnt, bg_cnt) = images.cache_stats();
                             ui.horizontal_wrapped(|ui| {
                                 ui.label(txt_med(
@@ -1418,7 +1550,7 @@ pub fn render_settings_view(
                             if toggle_row(
                                 ui,
                                 "pref_autostart",
-                                loc("Launch with Windows", "Запускать вместе с Windows"),
+                                loc("Launch at system startup", "Запускать вместе с системой"),
                                 &mut auto_w,
                                 accent,
                                 text_primary,
@@ -1439,6 +1571,25 @@ pub fn render_settings_view(
                                 ) {
                                     hub.prefs.autostart_minimized = min_w;
                                     let _ = crate::win_dwm::set_windows_autostart(true, min_w);
+                                    hub.save_prefs();
+                                }
+                            }
+                            #[cfg(target_os = "linux")]
+                            {
+                                ui.add_space(10.0);
+                                let mut ssd = hub.prefs.linux_ssd_decorations;
+                                if toggle_row(
+                                    ui,
+                                    "pref_linux_ssd",
+                                    loc(
+                                        "System window frame (SSD, restart required)",
+                                        "Системная рамка окна (SSD, нужен перезапуск)",
+                                    ),
+                                    &mut ssd,
+                                    accent,
+                                    text_primary,
+                                ) {
+                                    hub.prefs.linux_ssd_decorations = ssd;
                                     hub.save_prefs();
                                 }
                             }
@@ -1649,26 +1800,44 @@ pub fn render_settings_view(
                                             "Обои применены к фону"
                                         });
                                     }
-                                    if theme.studio.custom_wallpaper.is_some()
-                                        && pill_btn(
-                                            ui,
-                                            "set_clr_wp",
-                                            loc("Reset", "Сбросить"),
-                                            None,
-                                            Vec2::new(92.0, 30.0),
-                                            Color32::TRANSPARENT,
-                                            seg_bg,
-                                            text_secondary,
-                                            Some(card_stroke),
-                                            8.0,
-                                        )
-                                        .clicked()
-                                    {
-                                        theme.studio.custom_wallpaper = None;
-                                        theme_changed = true;
-                                    }
                                 });
                             }
+                            ui.add_space(6.0);
+                            ui.horizontal_wrapped(|ui| {
+                                if pill_btn(
+                                    ui,
+                                    "set_clean_bg",
+                                    loc("No wallpaper / Clean background", "Без обоев / Чистый фон"),
+                                    Some(Icon::Close),
+                                    Vec2::new(220.0, 28.0),
+                                    Color32::TRANSPARENT,
+                                    seg_act,
+                                    text_primary,
+                                    Some(card_stroke),
+                                    8.0,
+                                )
+                                .clicked()
+                                {
+                                    extras
+                                        .glass_layout
+                                        .reset_to_clean_background(&mut theme.studio);
+                                    extras.layout_dirty = true;
+                                    theme_changed = true;
+                                    hub.push_toast(loc(
+                                        "Reset to clean solid background",
+                                        "Установлен чистый фон без обоев",
+                                    ));
+                                }
+                                if let Some(ref wp) = theme.studio.custom_wallpaper
+                                    && let Some(name) = std::path::Path::new(wp).file_name()
+                                {
+                                    ui.label(txt_reg(
+                                        format!("Файл: {}", name.to_string_lossy()),
+                                        11.0,
+                                        text_secondary,
+                                    ));
+                                }
+                            });
 
                             ui.add_space(10.0);
                             if toggle_row(
@@ -1684,6 +1853,7 @@ pub fn render_settings_view(
 
                             ui.add_space(8.0);
                             extras.glass_layout.ensure_all_panels();
+                            let mut disable_linked_capsule = false;
                             for &kind in PanelKind::all() {
                                 let panel = extras.glass_layout.panel_mut(kind);
                                 ui.horizontal(|ui| {
@@ -1747,10 +1917,13 @@ pub fn render_settings_view(
                                             if ui
                                                 .checkbox(
                                                     &mut panel.detached,
-                                                    loc("Detach outside window", "Открепить (отдельное окно)"),
+                                                    loc("Detach outside window", "Открепить (свободный виджет)"),
                                                 )
                                                 .changed()
                                             {
+                                                if panel.detached {
+                                                    disable_linked_capsule = true;
+                                                }
                                                 extras.layout_dirty = true;
                                             }
                                             if panel.detached
@@ -1792,6 +1965,9 @@ pub fn render_settings_view(
                                     });
                                 }
                                 ui.add_space(4.0);
+                            }
+                            if disable_linked_capsule {
+                                extras.glass_layout.linked_capsule.enabled = false;
                             }
 
                             ui.add_space(8.0);
@@ -1916,6 +2092,49 @@ pub fn render_settings_view(
                                 }
                                 ui.add_space(6.0);
                             }
+                            ui.add_space(4.0);
+                            ui.horizontal_wrapped(|ui| {
+                                if pill_btn(
+                                    ui,
+                                    "dw_hide_all",
+                                    loc("Hide all", "Скрыть все"),
+                                    Some(Icon::Close),
+                                    Vec2::new(112.0, 26.0),
+                                    seg_bg,
+                                    seg_act,
+                                    text_primary,
+                                    None,
+                                    8.0,
+                                )
+                                .clicked()
+                                {
+                                    extras.desktop_widgets.disable_all();
+                                    crate::widgets_desktop::clear_all_widget_style_caches();
+                                    extras.widgets_dirty = true;
+                                }
+                                if pill_btn(
+                                    ui,
+                                    "dw_reset_pos",
+                                    loc("Reset positions", "Сбросить позиции"),
+                                    Some(Icon::Refresh),
+                                    Vec2::new(146.0, 26.0),
+                                    seg_bg,
+                                    seg_act,
+                                    text_primary,
+                                    None,
+                                    8.0,
+                                )
+                                .clicked()
+                                {
+                                    extras.desktop_widgets.reset_positions();
+                                    crate::widgets_desktop::clear_all_widget_style_caches();
+                                    extras.widgets_dirty = true;
+                                    hub.push_toast(loc(
+                                        "Widget positions reset",
+                                        "Позиции виджетов сброшены",
+                                    ));
+                                }
+                            });
                         });
                 });
 
@@ -1970,33 +2189,6 @@ pub fn render_settings_view(
                             };
                             ui.label(txt_reg(label, 12.0, text_secondary));
                             ui.add_space(8.0);
-                        }
-                        ui.label(txt_reg(
-                            loc("Local Whisper lyrics sync model", "Локальная модель Whisper для таймкодов текста"),
-                            11.5,
-                            text_secondary,
-                        ));
-                        ui.add_space(4.0);
-                        if segmented_bar(
-                            ui,
-                            &mut hub.prefs.whisper_model,
-                            &[
-                                (
-                                    crate::state::WhisperModelPref::Base,
-                                    loc("Base (Fast, ~60 MB)", "Base (Быстрая, ~60 МБ)"),
-                                ),
-                                (
-                                    crate::state::WhisperModelPref::Small,
-                                    loc("Small (Accurate, ~190 MB)", "Small (Точная, ~190 МБ)"),
-                                ),
-                            ],
-                            seg_bg,
-                            seg_act,
-                            text_secondary,
-                            text_primary,
-                            7.0,
-                        ) {
-                            hub.save_prefs();
                         }
                         ui.add_space(10.0);
                         ui.label(txt_reg(tr("settings.scrobble"), 11.5, text_secondary));
@@ -2323,8 +2515,17 @@ pub fn render_settings_view(
 
                         ui.add_space(8.0);
                         ui.label(txt_reg(
-                            loc("Windows media controls, taskbar progress and global hotkeys",
-                                "Системное управление медиа, прогресс в панели задач и глобальные горячие клавиши"),
+                            if cfg!(target_os = "windows") {
+                                loc(
+                                    "Windows media controls, taskbar progress and global hotkeys",
+                                    "Системное управление медиа, прогресс в панели задач и глобальные горячие клавиши",
+                                )
+                            } else {
+                                loc(
+                                    "MPRIS2 media controls, taskbar progress and global hotkeys",
+                                    "Управление медиа MPRIS2, прогресс в панели задач и глобальные горячие клавиши",
+                                )
+                            },
                             12.0,
                             text_secondary,
                         ));
@@ -2347,10 +2548,21 @@ pub fn render_settings_view(
                         ) {
                             hub.save_prefs();
                         }
-                        ui.label(txt_reg(loc(
-                            "Frees old artwork when the cache grows or Windows is low on memory.",
-                            "Освобождает старые обложки, когда кэш растёт или Windows не хватает памяти.",
-                        ), 12.0, text_secondary));
+                        ui.label(txt_reg(
+                            if cfg!(target_os = "windows") {
+                                loc(
+                                    "Frees old artwork when the cache grows or Windows is low on memory.",
+                                    "Освобождает старые обложки, когда кэш растёт или Windows не хватает памяти.",
+                                )
+                            } else {
+                                loc(
+                                    "Frees old artwork when the cache grows or the system is low on memory.",
+                                    "Освобождает старые обложки, когда кэш растёт или системе не хватает памяти.",
+                                )
+                            },
+                            12.0,
+                            text_secondary,
+                        ));
                         ui.add_space(8.0);
                         let storage_ref = hub.api.storage();
                         let paths = storage_ref.paths();
@@ -2572,7 +2784,188 @@ pub fn render_settings_view(
                     seg_bg,
                     seg_act,
                 );
-                ui.add_space(18.0);
+                ui.add_space(16.0);
+
+                // Bottom row: YooMoney support button (left) + Telegram community button (right)
+                const YOOMONEY_URL: &str = "https://yoomoney.ru/to/4100119625191730";
+                const TELEGRAM_URL: &str = "https://t.me/rustsound";
+                let btn_h = 42.0;
+                let btn_gap = 12.0;
+                let icon_sz = 20.0;
+                let icon_gap = 9.0;
+                let yoo_label = loc("Support developer", "Поддержать разработчика");
+                let tg_label = loc("Our community", "Наше сообщество");
+                let yoo_galley_w = ui
+                    .painter()
+                    .layout_no_wrap(yoo_label.to_string(), font_semibold(13.5), Color32::WHITE)
+                    .size()
+                    .x;
+                let tg_galley_w = ui
+                    .painter()
+                    .layout_no_wrap(tg_label.to_string(), font_semibold(13.5), Color32::WHITE)
+                    .size()
+                    .x;
+                let min_btn_w = (yoo_galley_w.max(tg_galley_w) + icon_sz + icon_gap + 32.0).max(200.0);
+                let avail_w = ui.available_width();
+                let stacked = avail_w < min_btn_w * 2.0 + btn_gap;
+                let btn_w = if stacked {
+                    avail_w.min(320.0)
+                } else {
+                    ((avail_w - btn_gap) * 0.5).clamp(min_btn_w, min_btn_w.max(268.0))
+                };
+
+                let render_yoomoney_btn = |ui: &mut Ui, hub: &mut DataHub, w: f32| {
+                    let (rect, resp) =
+                        ui.allocate_exact_size(Vec2::new(w, btn_h), Sense::click());
+                    let base = Color32::from_rgb(139, 63, 253); // #8B3FFD YooMoney brand violet
+                    let hover = Color32::from_rgb(156, 88, 255);
+                    let active = Color32::from_rgb(118, 44, 228);
+                    let bg = if resp.is_pointer_button_down_on() {
+                        active
+                    } else if resp.hovered() {
+                        hover
+                    } else {
+                        base
+                    };
+                    if resp.hovered() {
+                        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                    }
+                    ui.painter().rect_filled(rect, CornerRadius::same(11), bg);
+                    ui.painter().rect_stroke(
+                        rect,
+                        CornerRadius::same(11),
+                        Stroke::new(
+                            1.0,
+                            Color32::from_rgba_unmultiplied(
+                                255,
+                                255,
+                                255,
+                                if resp.hovered() { 72 } else { 38 },
+                            ),
+                        ),
+                        egui::StrokeKind::Inside,
+                    );
+                    let label_text = loc("Support developer", "Поддержать разработчика");
+                    let galley = ui.painter().layout_no_wrap(
+                        label_text.to_string(),
+                        font_semibold(13.5),
+                        Color32::WHITE,
+                    );
+                    let icon_sz = 20.0;
+                    let gap = 9.0;
+                    let total_w = icon_sz + gap + galley.size().x;
+                    let start_x = rect.center().x - total_w * 0.5;
+                    let icon_rect = Rect::from_center_size(
+                        Pos2::new(start_x + icon_sz * 0.5, rect.center().y),
+                        Vec2::splat(icon_sz),
+                    );
+                    crate::icons::draw_yoomoney_icon(
+                        ui.painter(),
+                        icon_rect,
+                        Color32::WHITE,
+                        bg,
+                    );
+                    let text_pos = Pos2::new(
+                        start_x + icon_sz + gap,
+                        rect.center().y - galley.size().y * 0.5,
+                    );
+                    ui.painter().galley(text_pos, galley, Color32::WHITE);
+                    if resp.on_hover_text(YOOMONEY_URL).clicked()
+                        && !crate::win_dwm::open_support_url(YOOMONEY_URL)
+                    {
+                        hub.push_toast(loc(
+                            "Could not open browser. Link copied.",
+                            "Не удалось открыть браузер. Ссылка скопирована.",
+                        ));
+                        ui.ctx().copy_text(YOOMONEY_URL.to_string());
+                    }
+                };
+
+                let render_telegram_btn = |ui: &mut Ui, hub: &mut DataHub, w: f32| {
+                    let (rect, resp) =
+                        ui.allocate_exact_size(Vec2::new(w, btn_h), Sense::click());
+                    let base = Color32::from_rgb(42, 171, 238); // #2AABEE Telegram brand blue
+                    let hover = Color32::from_rgb(55, 184, 245); // #37B8F5
+                    let active = Color32::from_rgb(30, 150, 209); // #1E96D1
+                    let bg = if resp.is_pointer_button_down_on() {
+                        active
+                    } else if resp.hovered() {
+                        hover
+                    } else {
+                        base
+                    };
+                    if resp.hovered() {
+                        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                    }
+                    ui.painter().rect_filled(rect, CornerRadius::same(11), bg);
+                    ui.painter().rect_stroke(
+                        rect,
+                        CornerRadius::same(11),
+                        Stroke::new(
+                            1.0,
+                            Color32::from_rgba_unmultiplied(
+                                255,
+                                255,
+                                255,
+                                if resp.hovered() { 76 } else { 42 },
+                            ),
+                        ),
+                        egui::StrokeKind::Inside,
+                    );
+                    let label_text = loc("Our community", "Наше сообщество");
+                    let galley = ui.painter().layout_no_wrap(
+                        label_text.to_string(),
+                        font_semibold(13.5),
+                        Color32::WHITE,
+                    );
+                    let icon_sz = 20.0;
+                    let gap = 9.0;
+                    let total_w = icon_sz + gap + galley.size().x;
+                    let start_x = rect.center().x - total_w * 0.5;
+                    let icon_rect = Rect::from_center_size(
+                        Pos2::new(start_x + icon_sz * 0.5, rect.center().y),
+                        Vec2::splat(icon_sz),
+                    );
+                    crate::icons::draw_telegram_icon(
+                        ui.painter(),
+                        icon_rect,
+                        Color32::WHITE,
+                        bg,
+                    );
+                    let text_pos = Pos2::new(
+                        start_x + icon_sz + gap,
+                        rect.center().y - galley.size().y * 0.5,
+                    );
+                    ui.painter().galley(text_pos, galley, Color32::WHITE);
+                    if resp.on_hover_text(TELEGRAM_URL).clicked()
+                        && !crate::win_dwm::open_community_url(TELEGRAM_URL)
+                    {
+                        hub.push_toast(loc(
+                            "Could not open browser. Link copied.",
+                            "Не удалось открыть браузер. Ссылка скопирована.",
+                        ));
+                        ui.ctx().copy_text(TELEGRAM_URL.to_string());
+                    }
+                };
+
+                if stacked {
+                    ui.vertical_centered(|ui| {
+                        render_yoomoney_btn(ui, hub, btn_w);
+                        ui.add_space(10.0);
+                        render_telegram_btn(ui, hub, btn_w);
+                    });
+                } else {
+                    let row_w = btn_w * 2.0 + btn_gap;
+                    let pad_left = ((avail_w - row_w) * 0.5).max(0.0);
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 0.0;
+                        ui.add_space(pad_left);
+                        render_yoomoney_btn(ui, hub, btn_w);
+                        ui.add_space(btn_gap);
+                        render_telegram_btn(ui, hub, btn_w);
+                    });
+                }
+                ui.add_space(22.0);
             });
     });
 

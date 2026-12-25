@@ -1,0 +1,215 @@
+name: Linux Build & Compatibility
+
+on:
+  push:
+    branches: [main, linux-port]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build-x86_64:
+    name: Build Linux x86_64 (glibc 2.35)
+    runs-on: ubuntu-22.04
+    container:
+      image: ubuntu:22.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Install build dependencies
+        run: |
+          apt-get update -qq
+          DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+            build-essential pkg-config cmake curl ca-certificates git file \
+            libasound2-dev libudev-dev libxcb1-dev libxkbcommon-dev \
+            libssl-dev libdbus-1-dev dpkg-dev rpm tar gzip wget desktop-file-utils
+          curl -fsSL https://sh.rustup.rs | sh -s -- -y --default-toolchain stable --component clippy
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+
+      - name: Install appimagetool and nfpm
+        run: |
+          curl -fsSL -o /usr/local/bin/appimagetool \
+            https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-x86_64.AppImage
+          chmod +x /usr/local/bin/appimagetool
+          curl -fsSL https://github.com/goreleaser/nfpm/releases/download/v2.43.1/nfpm_2.43.1_Linux_x86_64.tar.gz \
+            | tar -xz -C /usr/local/bin nfpm
+
+      - name: Check, strict Clippy, and Test (workspace excluding rc-installer)
+        run: |
+          rustc --version
+          cargo --version
+          cargo check --workspace --exclude rc-installer --all-targets --locked
+          cargo clippy --workspace --exclude rc-installer --all-targets --locked -- -D warnings
+          cargo test --workspace --exclude rc-installer --locked
+
+      - name: Build dist binary
+        run: cargo build --profile dist -p rc-app --locked
+
+      - name: Verify max GLIBC symbol version <= 2.36
+        run: |
+          BIN="target/dist/rustsound"
+          echo "=== ldd ==="
+          ldd "$BIN"
+          ! ldd "$BIN" | grep -q "not found"
+          echo "=== Highest GLIBC symbols ==="
+          MAX_GLIBC=$(objdump -T "$BIN" | grep -oE 'GLIBC_[0-9]+\.[0-9]+' | sort -uV | tail -n 1)
+          echo "Max GLIBC required: $MAX_GLIBC"
+          test "$(printf '%s\nGLIBC_2.36\n' "$MAX_GLIBC" | sort -V | tail -n 1)" = "GLIBC_2.36"
+
+      - name: Package artifacts (.tar.gz, .deb, .AppImage, .rpm)
+        run: |
+          bash -n packaging/linux/build-packages.sh packaging/linux/install-user.sh packaging/linux/uninstall-user.sh packaging/linux/write-release-manifest.sh packaging/linux/PKGBUILD
+          desktop-file-validate packaging/linux/rustsound.desktop
+          VERSION=$(grep -m1 '^version = ' Cargo.toml | cut -d'"' -f2)
+          bash packaging/linux/build-packages.sh "$VERSION" x86_64 target/dist/rustsound dist/linux-x86_64
+          bash packaging/linux/write-release-manifest.sh "$VERSION" x86_64 dist/linux-x86_64
+          ls -lh dist/linux-x86_64
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux-x86_64
+          path: dist/linux-x86_64/*
+
+  build-aarch64:
+    name: Build Linux aarch64 (ARM64)
+    runs-on: ubuntu-24.04-arm
+    container:
+      image: ubuntu:22.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Install build dependencies
+        run: |
+          apt-get update -qq
+          DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+            build-essential pkg-config cmake curl ca-certificates git file \
+            libasound2-dev libudev-dev libxcb1-dev libxkbcommon-dev \
+            libssl-dev libdbus-1-dev dpkg-dev rpm tar gzip wget desktop-file-utils
+          curl -fsSL https://sh.rustup.rs | sh -s -- -y --default-toolchain stable --component clippy
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+
+      - name: Install appimagetool and nfpm (arm64)
+        run: |
+          curl -fsSL -o /usr/local/bin/appimagetool \
+            https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-aarch64.AppImage
+          chmod +x /usr/local/bin/appimagetool
+          curl -fsSL https://github.com/goreleaser/nfpm/releases/download/v2.43.1/nfpm_2.43.1_Linux_arm64.tar.gz \
+            | tar -xz -C /usr/local/bin nfpm
+
+      - name: Test & build dist binary (aarch64)
+        run: |
+          rustc --version
+          cargo test --workspace --exclude rc-installer --locked
+          cargo build --profile dist -p rc-app --locked
+
+      - name: Verify max GLIBC symbol version <= 2.36 (aarch64)
+        run: |
+          BIN="target/dist/rustsound"
+          ldd "$BIN"
+          ! ldd "$BIN" | grep -q "not found"
+          MAX_GLIBC=$(objdump -T "$BIN" | grep -oE 'GLIBC_[0-9]+\.[0-9]+' | sort -uV | tail -n 1)
+          echo "Max GLIBC required: $MAX_GLIBC"
+          test "$(printf '%s\nGLIBC_2.36\n' "$MAX_GLIBC" | sort -V | tail -n 1)" = "GLIBC_2.36"
+
+      - name: Package artifacts (aarch64)
+        run: |
+          VERSION=$(grep -m1 '^version = ' Cargo.toml | cut -d'"' -f2)
+          bash packaging/linux/build-packages.sh "$VERSION" aarch64 target/dist/rustsound dist/linux-aarch64
+          bash packaging/linux/write-release-manifest.sh "$VERSION" aarch64 dist/linux-aarch64
+          ls -lh dist/linux-aarch64
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux-aarch64
+          path: dist/linux-aarch64/*
+
+  distro-smoke:
+    name: Smoke test (${{ matrix.distro }})
+    needs: build-x86_64
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - distro: archlinux
+            image: archlinux:latest
+            kind: arch
+          - distro: kali
+            image: kalilinux/kali-rolling
+            kind: deb
+          - distro: debian-12
+            image: debian:bookworm
+            kind: deb
+          - distro: ubuntu-22.04
+            image: ubuntu:22.04
+            kind: deb
+          - distro: ubuntu-24.04
+            image: ubuntu:24.04
+            kind: deb
+          - distro: fedora
+            image: fedora:latest
+            kind: rpm
+    container:
+      image: ${{ matrix.image }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: linux-x86_64
+          path: dist
+
+      - name: Install package and smoke-test
+        run: |
+          set -euo pipefail
+          case "${{ matrix.kind }}" in
+            arch)
+              pacman -Syu --noconfirm alsa-lib libgl mesa libxkbcommon libx11 libxcb xorg-server-xvfb xorg-xauth dbus tar gzip pacman-contrib desktop-file-utils
+              desktop-file-validate packaging/linux/rustsound.desktop
+              bash -n packaging/linux/PKGBUILD
+              useradd -m builder
+              cp packaging/linux/PKGBUILD /home/builder/PKGBUILD
+              chown builder:builder /home/builder/PKGBUILD
+              su - builder -c "cd /home/builder && makepkg --printsrcinfo" > /dev/null
+              mkdir -p /tmp/rs && tar -xzf dist/rustsound-*.tar.gz -C /tmp/rs
+              BIN=$(find /tmp/rs -maxdepth 2 -type f -name rustsound | head -n1)
+              ldd "$BIN"
+              ! ldd "$BIN" | grep -q "not found"
+              TMPDIR=/tmp LIBGL_ALWAYS_SOFTWARE=1 xvfb-run -a timeout 15 "$BIN" --safe-mode --smoke-exit || true
+              grep -q "smoke-ok" /tmp/Rustsound-Startup.log
+              ;;
+            deb)
+              apt-get update -qq
+              DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+                ./dist/rustsound_*_amd64.deb xvfb xauth libgl1 libegl1 libgl1-mesa-dri libxkbcommon0 dbus-x11
+              ldd /usr/bin/rustsound
+              ! ldd /usr/bin/rustsound | grep -q "not found"
+              TMPDIR=/tmp LIBGL_ALWAYS_SOFTWARE=1 xvfb-run -a timeout 15 /usr/bin/rustsound --safe-mode --smoke-exit || true
+              grep -q "smoke-ok" /tmp/Rustsound-Startup.log
+              if [[ "${{ matrix.distro }}" == "ubuntu-24.04" ]] && ls dist/rustsound-*-x86_64.AppImage >/dev/null 2>&1; then
+                rm -f /tmp/Rustsound-Startup.log
+                AI=$(ls dist/rustsound-*-x86_64.AppImage | head -n1)
+                chmod +x "$AI"
+                TMPDIR=/tmp LIBGL_ALWAYS_SOFTWARE=1 xvfb-run -a timeout 20 "$AI" --appimage-extract-and-run --safe-mode --smoke-exit || true
+                grep -q "smoke-ok" /tmp/Rustsound-Startup.log
+              fi
+              ;;
+            rpm)
+              dnf install -y ./dist/rustsound-*.x86_64.rpm xorg-x11-server-Xvfb xorg-x11-xauth mesa-libGL mesa-libEGL mesa-dri-drivers libxkbcommon dbus-x11
+              ldd /usr/bin/rustsound
+              ! ldd /usr/bin/rustsound | grep -q "not found"
+              TMPDIR=/tmp LIBGL_ALWAYS_SOFTWARE=1 xvfb-run -a timeout 15 /usr/bin/rustsound --safe-mode --smoke-exit || true
+              grep -q "smoke-ok" /tmp/Rustsound-Startup.log
+              ;;
+          esac
