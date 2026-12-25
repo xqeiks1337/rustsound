@@ -7,7 +7,7 @@ pkgdesc="Native SoundCloud desktop client with DSP, live wallpapers, MPRIS2, and
 arch=('x86_64' 'aarch64')
 url="https://github.com/xqeiks1337/rustsound"
 license=('GPL-3.0-only')
-depends=('alsa-lib' 'glibc' 'libxkbcommon')
+depends=('alsa-lib' 'glibc' 'libxkbcommon' 'libx11' 'libxcb' 'libxcursor' 'libxi' 'libxrandr')
 optdepends=(
     'ffmpeg: live video wallpapers'
     'pipewire-alsa: PipeWire audio backend via ALSA'

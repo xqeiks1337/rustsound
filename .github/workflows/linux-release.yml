@@ -171,11 +171,12 @@ jobs:
           path: dist
 
       - name: Install package and smoke-test
+        shell: bash
         run: |
           set -euo pipefail
           case "${{ matrix.kind }}" in
             arch)
-              pacman -Syu --noconfirm alsa-lib libgl mesa libxkbcommon libx11 libxcb xorg-server-xvfb xorg-xauth dbus tar gzip pacman-contrib desktop-file-utils
+              pacman -Syu --noconfirm alsa-lib libgl mesa libxkbcommon libx11 libxcb libxcursor libxi libxrandr xorg-server-xvfb xorg-xauth dbus tar gzip pacman-contrib desktop-file-utils
               desktop-file-validate packaging/linux/rustsound.desktop
               bash -n packaging/linux/PKGBUILD
               useradd -m builder

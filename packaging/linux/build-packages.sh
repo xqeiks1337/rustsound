@@ -80,7 +80,7 @@ Version: ${VERSION}
 Section: sound
 Priority: optional
 Architecture: ${DEB_ARCH}
-Depends: libc6 (>= 2.35), libasound2t64 | libasound2, libxkbcommon0
+Depends: libc6 (>= 2.35), libasound2t64 | libasound2, libxkbcommon0, libx11-6, libx11-xcb1, libxcursor1, libxi6, libxrandr2, libwayland-client0
 Recommends: ffmpeg, pipewire-alsa | pulseaudio-utils, xdg-desktop-portal, libvulkan1, libgl1, libegl1
 Maintainer: Rustsound Contributors <noreply@rustsound.local>
 Description: Native SoundCloud desktop client
@@ -149,11 +149,19 @@ description: "Native SoundCloud desktop client"
 license: "GPL-3.0-only"
 depends:
   - alsa-lib
+  - libxkbcommon
+  - libX11
+  - libX11-xcb
+  - libXcursor
+  - libXi
+  - libXrandr
+  - libwayland-client
 recommends:
   - ffmpeg
   - xdg-desktop-portal
   - vulkan-loader
   - mesa-libGL
+  - mesa-libEGL
 contents:
   - src: "${ABS_BIN_PATH}"
     dst: /usr/bin/rustsound
