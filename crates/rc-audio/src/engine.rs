@@ -2605,15 +2605,26 @@ fn spawn_cpal_output_thread(
     let _ = std::thread::Builder::new()
         .name("rc-audio-output".to_string())
         .spawn(move || {
-            #[link(name = "winmm")]
-            unsafe extern "system" {
-                fn timeBeginPeriod(uperiod: u32) -> u32;
-                fn timeEndPeriod(uperiod: u32) -> u32;
-            }
-            struct TimerGuard;
-            impl Drop for TimerGuard { fn drop(&mut self) { unsafe { timeEndPeriod(1); } } }
-            unsafe { timeBeginPeriod(1); }
-            let _timer_guard = TimerGuard;
+            #[cfg(windows)]
+            let _timer_guard = {
+                #[link(name = "winmm")]
+                unsafe extern "system" {
+                    fn timeBeginPeriod(uperiod: u32) -> u32;
+                    fn timeEndPeriod(uperiod: u32) -> u32;
+                }
+                struct TimerGuard;
+                impl Drop for TimerGuard {
+                    fn drop(&mut self) {
+                        unsafe {
+                            timeEndPeriod(1);
+                        }
+                    }
+                }
+                unsafe {
+                    timeBeginPeriod(1);
+                }
+                TimerGuard
+            };
             let mut default_buffer_device: Option<String> = None;
             let mut disconnect_seq: u64 = 0;
             let mut had_active_device = false;

@@ -1882,17 +1882,17 @@ mod linux_hotkeys {
                         let mods = binding_mods(bind);
                         let mut ok = true;
                         for extra in [0u16, MOD_CAPS, MOD_NUM, MOD_CAPS | MOD_NUM] {
-                            let grabbed_ok = matches!(
-                                conn.grab_key(
+                            let grabbed_ok = conn
+                                .grab_key(
                                     false,
                                     root,
                                     ModMask::from(mods | extra),
                                     kc,
                                     GrabMode::ASYNC,
                                     GrabMode::ASYNC,
-                                ),
-                                Ok(cookie) if cookie.check().is_ok()
-                            );
+                                )
+                                .ok()
+                                .is_some_and(|cookie| cookie.check().is_ok());
                             if !grabbed_ok {
                                 ok = false;
                             }
