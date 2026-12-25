@@ -10,6 +10,7 @@ description = "UI-agnostic shared state, domain controllers, telemetry, animatio
 rc-net.workspace = true
 rc-core.workspace = true
 rc-audio.workspace = true
+dirs.workspace = true
 tokio.workspace = true
 serde.workspace = true
 serde_json.workspace = true

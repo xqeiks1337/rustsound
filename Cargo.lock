@@ -3704,6 +3704,7 @@ version = "1.2.3"
 dependencies = [
  "anyhow",
  "base64",
+ "dirs",
  "flate2",
  "parking_lot 0.13.0",
  "rc-audio",

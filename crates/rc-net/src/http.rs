@@ -21,13 +21,17 @@ use std::collections::{BTreeMap, HashMap};
 use std::io::Read;
 use std::net::{IpAddr, SocketAddr};
 use std::pin::Pin;
-use std::sync::{Arc, Weak};
+use std::sync::Arc;
+#[cfg(windows)]
+use std::sync::Weak;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::task::{Context as TaskContext, Poll};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::net::TcpStream;
-use tokio::sync::{OnceCell, Semaphore, watch};
+use tokio::sync::{Semaphore, watch};
+#[cfg(windows)]
+use tokio::sync::OnceCell;
 use tokio::task::JoinSet;
 use tokio_rustls::TlsConnector;
 use url::Url;
@@ -1225,7 +1229,10 @@ impl NetClient {
         );
         *telemetry.active_strategy.write() = config.desync.title().to_string();
 
-        Arc::new_cyclic(|weak| Self {
+        Arc::new_cyclic(|weak| {
+            #[cfg(not(windows))]
+            let _ = &weak;
+            Self {
             config: RwLock::new(config),
             tls: TlsConnector::from(tls_config.clone()),
             tls_h1: TlsConnector::from(tls_config_h1.clone()),
@@ -1249,6 +1256,7 @@ impl NetClient {
             mutation_bridge: OnceCell::new(),
             #[cfg(windows)]
             winhttp: Arc::new(crate::winhttp_mut::WinHttpClient::new()),
+            }
         })
     }
 

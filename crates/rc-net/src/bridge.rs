@@ -2,7 +2,9 @@ use crate::http::{NetClient, TransportStream};
 use anyhow::{Result, anyhow};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::pin::Pin;
-use std::sync::{Arc, Weak};
+use std::sync::Arc;
+#[cfg(windows)]
+use std::sync::Weak;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::task::{Context, Poll};
 use std::time::Duration;
@@ -59,6 +61,7 @@ pub async fn start_local_bridge(
 
 /// Internal bridge using `Weak<NetClient>` so `NetClient` can own a lazy mutation bridge
 /// without forming an `Arc` reference cycle or altering the user-facing `telemetry.bridge_port`.
+#[cfg(windows)]
 pub(crate) async fn start_local_bridge_weak(
     net: Weak<NetClient>,
     preferred_port: u16,
@@ -69,6 +72,7 @@ pub(crate) async fn start_local_bridge_weak(
 #[derive(Clone)]
 enum BridgeNetRef {
     Strong(Arc<NetClient>),
+    #[cfg(windows)]
     Weak(Weak<NetClient>),
 }
 
@@ -76,6 +80,7 @@ impl BridgeNetRef {
     fn upgrade(&self) -> Option<Arc<NetClient>> {
         match self {
             Self::Strong(arc) => Some(arc.clone()),
+            #[cfg(windows)]
             Self::Weak(weak) => weak.upgrade(),
         }
     }
