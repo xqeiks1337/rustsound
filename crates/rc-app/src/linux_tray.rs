@@ -176,11 +176,11 @@ impl ksni::Tray for RustsoundTray {
 
 fn rgba_to_argb_network(rgba: &[u8]) -> Vec<u8> {
     let mut argb = Vec::with_capacity(rgba.len());
-    for px in rgba.chunks_exact(4) {
-        argb.push(px[3]); // A
-        argb.push(px[0]); // R
-        argb.push(px[1]); // G
-        argb.push(px[2]); // B
+    for &[r, g, b, a] in rgba.as_chunks::<4>().0 {
+        argb.push(a); // A
+        argb.push(r); // R
+        argb.push(g); // G
+        argb.push(b); // B
     }
     argb
 }
