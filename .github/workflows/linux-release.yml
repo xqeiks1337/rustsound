@@ -176,7 +176,7 @@ jobs:
           set -euo pipefail
           case "${{ matrix.kind }}" in
             arch)
-              pacman -Syu --noconfirm alsa-lib libgl mesa libxkbcommon libx11 libxcb libxcursor libxi libxrandr xorg-server-xvfb xorg-xauth dbus tar gzip pacman-contrib desktop-file-utils
+              pacman -Syu --noconfirm alsa-lib libgl mesa libxkbcommon libxkbcommon-x11 libx11 libxcb libxcursor libxi libxrandr xorg-server-xvfb xorg-xauth dbus tar gzip pacman-contrib desktop-file-utils
               desktop-file-validate packaging/linux/rustsound.desktop
               bash -n packaging/linux/PKGBUILD
               useradd -m builder
@@ -188,7 +188,7 @@ jobs:
               ldd "$BIN"
               ! ldd "$BIN" | grep -q "not found"
               TMPDIR=/tmp LIBGL_ALWAYS_SOFTWARE=1 xvfb-run -a timeout 15 "$BIN" --safe-mode --smoke-exit || true
-              grep -q "smoke-ok" /tmp/Rustsound-Startup.log
+              grep -q "smoke-ok" /tmp/Rustsound-Startup.log || { cat /tmp/Rustsound-Startup.log || true; exit 1; }
               ;;
             deb)
               apt-get update -qq
@@ -197,13 +197,13 @@ jobs:
               ldd /usr/bin/rustsound
               ! ldd /usr/bin/rustsound | grep -q "not found"
               TMPDIR=/tmp LIBGL_ALWAYS_SOFTWARE=1 xvfb-run -a timeout 15 /usr/bin/rustsound --safe-mode --smoke-exit || true
-              grep -q "smoke-ok" /tmp/Rustsound-Startup.log
+              grep -q "smoke-ok" /tmp/Rustsound-Startup.log || { cat /tmp/Rustsound-Startup.log || true; exit 1; }
               if [[ "${{ matrix.distro }}" == "ubuntu-24.04" ]] && ls dist/rustsound-*-x86_64.AppImage >/dev/null 2>&1; then
                 rm -f /tmp/Rustsound-Startup.log
                 AI=$(ls dist/rustsound-*-x86_64.AppImage | head -n1)
                 chmod +x "$AI"
                 TMPDIR=/tmp LIBGL_ALWAYS_SOFTWARE=1 xvfb-run -a timeout 20 "$AI" --appimage-extract-and-run --safe-mode --smoke-exit || true
-                grep -q "smoke-ok" /tmp/Rustsound-Startup.log
+                grep -q "smoke-ok" /tmp/Rustsound-Startup.log || { cat /tmp/Rustsound-Startup.log || true; exit 1; }
               fi
               ;;
             rpm)
@@ -211,6 +211,6 @@ jobs:
               ldd /usr/bin/rustsound
               ! ldd /usr/bin/rustsound | grep -q "not found"
               TMPDIR=/tmp LIBGL_ALWAYS_SOFTWARE=1 xvfb-run -a timeout 15 /usr/bin/rustsound --safe-mode --smoke-exit || true
-              grep -q "smoke-ok" /tmp/Rustsound-Startup.log
+              grep -q "smoke-ok" /tmp/Rustsound-Startup.log || { cat /tmp/Rustsound-Startup.log || true; exit 1; }
               ;;
           esac
