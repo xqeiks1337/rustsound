@@ -1000,9 +1000,8 @@ mod linux {
                         || tok == "-0"
                         || tok == "--ignore-environment"
                         || tok == "--null"
+                        || is_env_assignment(tok)
                     {
-                        idx += 1;
-                    } else if is_env_assignment(tok) {
                         idx += 1;
                     } else {
                         break;

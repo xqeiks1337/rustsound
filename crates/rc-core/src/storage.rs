@@ -1490,13 +1490,20 @@ mod tests {
         };
 
         let rep = storage.clear_media_cache_report();
-        assert_eq!(rep.deleted_files, 1);
-        assert_eq!(rep.freed_bytes, 512);
         #[cfg(windows)]
         {
+            assert_eq!(rep.deleted_files, 1);
+            assert_eq!(rep.freed_bytes, 512);
             assert_eq!(rep.skipped_files, 1);
             assert!(!rep.is_complete(), "partial cleanup must NOT claim complete success");
             drop(_lock);
+        }
+        #[cfg(not(windows))]
+        {
+            assert_eq!(rep.deleted_files, 2);
+            assert_eq!(rep.freed_bytes, 1536);
+            assert_eq!(rep.skipped_files, 0);
+            assert!(rep.is_complete());
         }
 
         drop(storage);

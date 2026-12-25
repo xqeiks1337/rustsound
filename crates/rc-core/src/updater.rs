@@ -824,34 +824,26 @@ pub async fn download_and_apply_linux_update(
     let kind = detect_linux_install_kind();
     let release_url = format!("https://github.com/{REPO}/releases/tag/v{}", update.version());
     match kind {
-        LinuxInstallKind::Deb => {
-            return Ok(UpdateApplyResult::ExternalPackageManager {
-                manager: "apt / dpkg",
-                command: "sudo apt update && sudo apt install --only-upgrade rustsound".into(),
-                release_url,
-            });
-        }
-        LinuxInstallKind::Pacman => {
-            return Ok(UpdateApplyResult::ExternalPackageManager {
-                manager: "pacman / AUR",
-                command: "paru -Syu rustsound-bin  # или yay -Syu rustsound-bin".into(),
-                release_url,
-            });
-        }
-        LinuxInstallKind::Rpm => {
-            return Ok(UpdateApplyResult::ExternalPackageManager {
-                manager: "dnf / rpm",
-                command: "sudo dnf upgrade rustsound".into(),
-                release_url,
-            });
-        }
-        LinuxInstallKind::SystemOther => {
-            return Ok(UpdateApplyResult::ExternalPackageManager {
-                manager: "package manager",
-                command: format!("Откройте страницу релиза: {release_url}"),
-                release_url,
-            });
-        }
+        LinuxInstallKind::Deb => Ok(UpdateApplyResult::ExternalPackageManager {
+            manager: "apt / dpkg",
+            command: "sudo apt update && sudo apt install --only-upgrade rustsound".into(),
+            release_url,
+        }),
+        LinuxInstallKind::Pacman => Ok(UpdateApplyResult::ExternalPackageManager {
+            manager: "pacman / AUR",
+            command: "paru -Syu rustsound-bin  # или yay -Syu rustsound-bin".into(),
+            release_url,
+        }),
+        LinuxInstallKind::Rpm => Ok(UpdateApplyResult::ExternalPackageManager {
+            manager: "dnf / rpm",
+            command: "sudo dnf upgrade rustsound".into(),
+            release_url,
+        }),
+        LinuxInstallKind::SystemOther => Ok(UpdateApplyResult::ExternalPackageManager {
+            manager: "package manager",
+            command: format!("Откройте страницу релиза: {release_url}"),
+            release_url,
+        }),
         LinuxInstallKind::PortableTar(target_path) => {
             ensure!(
                 !is_system_managed_path(&target_path),

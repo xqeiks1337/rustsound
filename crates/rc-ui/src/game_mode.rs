@@ -1017,6 +1017,7 @@ impl GlobalHotkeyAction {
     }
 }
 
+#[cfg(target_os = "windows")]
 const WM_RELOAD_HOTKEYS: u32 = 0x0400 + 77; // WM_USER + 77
 
 pub struct GlobalHotkeysHandle {

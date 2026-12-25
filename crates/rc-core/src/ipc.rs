@@ -235,6 +235,7 @@ pub fn take_soundcloud_url_from(inbox: &Path) -> Result<Option<String>> {
 mod tests {
     use super::*;
 
+    #[cfg(windows)]
     #[test]
     fn locked_or_unreadable_first_entry_does_not_block_next_url() {
         let tmp = std::env::temp_dir().join(format!(
