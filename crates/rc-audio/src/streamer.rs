@@ -1790,26 +1790,26 @@ pub async fn download_track_offline(
     .await
     .context("Истёк общий срок офлайн-загрузки")??;
 
-    // Embed metadata + cover art in MP3 (ID3v2.3), M4A/MP4 (`moov/udta/meta/ilst`), AND Ogg/Opus (`OpusTags`)!
-    let final_bytes = if actual_ext.eq_ignore_ascii_case("mp3") {
-        prepend_id3v2_3_tags(raw_bytes, &track, art_bytes.as_deref())
-    } else if actual_ext.eq_ignore_ascii_case("m4a") || actual_ext.eq_ignore_ascii_case("mp4") {
-        inject_mp4_metadata_atoms(raw_bytes, &track, art_bytes.as_deref())
-    } else if actual_ext.eq_ignore_ascii_case("ogg") || actual_ext.eq_ignore_ascii_case("opus") {
-        rc_core::inject_ogg_opus_tags(
-            raw_bytes,
-            &track.title,
-            track.user.display_name(),
-            track.genre.as_deref(),
-            art_bytes.as_deref(),
-        )
-    } else {
-        raw_bytes
-    };
-
     let name = sanitize_filename(&format!("{} - {}", track.user.display_name(), track.title));
     let storage = api.storage().clone();
     tokio::task::spawn_blocking(move || {
+        // Tagging and validation can inspect the whole file. Keep both off the async runtime.
+        let final_bytes = if actual_ext.eq_ignore_ascii_case("mp3") {
+            prepend_id3v2_3_tags(raw_bytes, &track, art_bytes.as_deref())
+        } else if actual_ext.eq_ignore_ascii_case("m4a") || actual_ext.eq_ignore_ascii_case("mp4") {
+            inject_mp4_metadata_atoms(raw_bytes, &track, art_bytes.as_deref())
+        } else if actual_ext.eq_ignore_ascii_case("ogg") || actual_ext.eq_ignore_ascii_case("opus") {
+            rc_core::inject_ogg_opus_tags(
+                raw_bytes,
+                &track.title,
+                track.user.display_name(),
+                track.genre.as_deref(),
+                art_bytes.as_deref(),
+            )
+        } else {
+            raw_bytes
+        };
+
         let duration = track.duration_ms() as f64 / 1000.0;
         // Validate the tagged file before changing the library. Reuse its input without a second full PCM allocation.
         let mut frames = 0usize;
@@ -1860,9 +1860,45 @@ pub async fn download_track_offline(
     .await?
 }
 
+pub(crate) fn keep_local_offline(storage: &rc_core::Storage, mut track: Track) -> Result<PathBuf> {
+    let source = PathBuf::from(track.local_path.as_deref().context("Missing local source")?);
+    let extension = source.extension().and_then(|ext| ext.to_str()).context("Missing format")?;
+    let file = std::fs::File::open(&source)?;
+    let size = file.metadata()?.len();
+    anyhow::ensure!(size > 0, "Empty audio file");
+    let name = sanitize_filename(&track.title);
+    let dest = storage.paths().downloads_dir.join(format!("{name} [{}].{extension}", track.id));
+    if source == dest {
+        return Ok(dest);
+    }
+    track.local_path = Some(dest.to_string_lossy().into_owned());
+
+    storage.with_offline_file_lock(|| {
+        write_offline_atomically(
+            &dest,
+            |output| {
+                let mut input = file;
+                let copied = std::io::copy(&mut input, output)?;
+                anyhow::ensure!(copied == size, "Source file changed while copying");
+                Ok(())
+            },
+            || storage.register_offline_track(&track, &dest, size),
+        )?;
+        Ok(dest)
+    })
+}
+
 fn write_download_atomically(
     dest: &Path,
     data: &[u8],
+    commit: impl FnOnce() -> Result<()>,
+) -> Result<()> {
+    write_offline_atomically(dest, |file| Ok(file.write_all(data)?), commit)
+}
+
+fn write_offline_atomically(
+    dest: &Path,
+    write: impl FnOnce(&mut std::fs::File) -> Result<()>,
     commit: impl FnOnce() -> Result<()>,
 ) -> Result<()> {
     let id = SPOOL_ID.fetch_add(1, Ordering::Relaxed);
@@ -1878,7 +1914,7 @@ fn write_download_atomically(
         .open(&part)?;
     let result = (|| {
         let mut file = file;
-        file.write_all(data)?;
+        write(&mut file)?;
         file.sync_all()?;
         drop(file);
 

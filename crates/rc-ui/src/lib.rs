@@ -11,6 +11,7 @@ pub mod layout;
 pub mod live_wallpaper;
 mod lyric_editor;
 pub mod platform;
+mod search;
 pub mod state;
 pub mod theme;
 pub mod views;

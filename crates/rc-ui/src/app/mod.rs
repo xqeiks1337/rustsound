@@ -1825,7 +1825,8 @@ impl eframe::App for RustsoundApp {
         self.audio
             .set_low_memory_mode(main_hidden || gm_active || profile.is_lite());
         let hide_widgets = gm_active && self.game_mode.config.hide_widgets_in_game;
-        let visualizer_visible = profile != PerformanceProfile::UltraLite
+        let visualizer_visible = !gm_active
+            && profile != PerformanceProfile::UltraLite
             && snap.state.is_active()
             && ((self.desktop_widgets.visualizer.enabled && !hide_widgets)
                 || (!self.hub.prefs.performance_profile.is_lite()
@@ -1833,7 +1834,9 @@ impl eframe::App for RustsoundApp {
                     && is_focused_early
                     && (self.zen_mode
                         || self.mini_mode
-                        || self.hub.page == NavPage::Home
+                        || (self.hub.page == NavPage::Home
+                            && self.theme.mode == UiMode::CustomGlassStudio
+                            && self.theme.studio.widgets.show_ambient_glow)
                         || self.hub.page == NavPage::TrackDetail
                         || self.hub.page == NavPage::Reels)));
         self.audio.set_spectrum_enabled(visualizer_visible);
@@ -2216,10 +2219,11 @@ impl eframe::App for RustsoundApp {
                 false,
             );
             trace_boot("onboarding");
+            let onb_bg = Color32::from_rgb(14, 17, 21);
             ctx.layer_painter(egui::LayerId::background()).rect_filled(
                 ctx.content_rect(),
                 0.0,
-                Color32::from_rgb(12, 12, 14),
+                onb_bg,
             );
             Panel::top("onboard_top_bar")
                 .exact_size(38.0)
@@ -2227,7 +2231,7 @@ impl eframe::App for RustsoundApp {
                 .show_separator_line(false)
                 .frame(
                     Frame::new()
-                        .fill(Color32::from_rgb(12, 12, 14))
+                        .fill(onb_bg)
                         .inner_margin(Margin::symmetric(12, 0)),
                 )
                 .show(root_ui, |ui| {
@@ -2255,7 +2259,7 @@ impl eframe::App for RustsoundApp {
 
             let mut completed = OnboardingAction::None;
             CentralPanel::default()
-                .frame(Frame::new().fill(Color32::from_rgb(12, 12, 14)))
+                .frame(Frame::new().fill(onb_bg))
                 .show(root_ui, |ui| {
                     completed =
                         render_onboarding_screen(ui, ctx, &mut self.onboarding, &self.theme);
@@ -2583,7 +2587,12 @@ impl eframe::App for RustsoundApp {
         self.draw_linked_capsule_drop_preview(ctx, live_accent);
 
         // What's New modal (shown once per version upgrade or from Settings)
-        if crate::views::whats_new::render_whats_new_modal(ctx, &mut self.hub.show_whats_new) {
+        let wn_style = crate::views::whats_new::WhatsNewStyle::from_theme(&self.theme, live_accent);
+        if crate::views::whats_new::render_whats_new_modal(
+            ctx,
+            &mut self.hub.show_whats_new,
+            wn_style,
+        ) {
             let _ = self.hub.api.storage().set_json(
                 "last_seen_version_v1",
                 &crate::views::whats_new::APP_VERSION.to_string(),

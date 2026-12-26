@@ -5,7 +5,7 @@ use crate::kit::{contrast_fg, pill_btn};
 use crate::theme::SC_ORANGE;
 use egui::{Color32, CornerRadius, Frame, Margin, ScrollArea, Stroke, Ui, Vec2};
 use image::{Rgba, RgbaImage};
-use rc_core::{StatsPeriod, StatsSummary, Storage, compute_stats};
+use rc_core::{StatsPeriod, StatsSummary, Storage};
 use std::path::PathBuf;
 
 #[derive(Default)]
@@ -54,8 +54,7 @@ impl StatsPageState {
             let (send, receive) = mpsc::channel();
             self.pending = Some(receive);
             std::thread::spawn(move || {
-                let rows = storage.list_play_history();
-                let _ = send.send((period, compute_stats(&rows, period)));
+                let _ = send.send((period, period.read(&storage)));
             });
         }
     }

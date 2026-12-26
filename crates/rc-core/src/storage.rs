@@ -807,6 +807,28 @@ impl Storage {
             .filter(|path| path.is_file())
     }
 
+    pub fn verify_offline_files(&self) -> Result<(usize, usize, usize)> {
+        let paths = {
+            let conn = self.conn.lock();
+            let mut query = conn.prepare("SELECT file_path, file_size FROM offline_tracks")?;
+            query.query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?)))?
+                .collect::<rusqlite::Result<Vec<_>>>()?
+        };
+        let mut available = 0;
+        let mut missing = 0;
+        let mut size_changed_or_unreadable = 0;
+        for (path, expected_size) in paths {
+            match std::fs::metadata(path) {
+                Ok(metadata) if metadata.is_file() && expected_size > 0 && metadata.len() == expected_size as u64 => {
+                    available += 1;
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => missing += 1,
+                _ => size_changed_or_unreadable += 1,
+            }
+        }
+        Ok((available, missing, size_changed_or_unreadable))
+    }
+
     pub fn list_offline_tracks(&self) -> Vec<OfflineTrackEntry> {
         // Collect raw DB rows and release the SQLite mutex BEFORE doing filesystem stat (`Path::exists`)
         // and JSON deserialization, avoiding lock contention across UI/audio threads.
@@ -1067,10 +1089,13 @@ impl Storage {
     }
 
     pub fn record_play(&self, track: &Track, listened_ms: u64) -> Result<()> {
+        self.record_play_at(track, listened_ms, chrono::Utc::now().timestamp())
+    }
+
+    pub fn record_play_at(&self, track: &Track, listened_ms: u64, started_at: i64) -> Result<()> {
         if listened_ms < 1_000 {
             return Ok(());
         }
-        let now = chrono::Utc::now().timestamp();
         let conn = self.conn.lock();
         conn.execute(
             "INSERT INTO play_history (track_id, title, artist, artwork_url, started_at, listened_ms)
@@ -1080,7 +1105,7 @@ impl Storage {
                 track.title,
                 track.user.display_name(),
                 track.best_artwork_url(),
-                now,
+                started_at,
                 listened_ms as i64,
             ],
         )?;
@@ -1088,15 +1113,20 @@ impl Storage {
     }
 
     pub fn list_play_history(&self) -> Vec<crate::stats::PlayHistoryRow> {
+        self.list_play_history_between(i64::MIN, i64::MAX)
+    }
+
+    pub(crate) fn list_play_history_between(&self, start: i64, end: i64) -> Vec<crate::stats::PlayHistoryRow> {
         let conn = self.conn.lock();
         let mut stmt = match conn.prepare(
             "SELECT track_id, title, artist, artwork_url, started_at, listened_ms
-             FROM play_history ORDER BY started_at DESC",
+             FROM play_history WHERE started_at >= ?1 AND started_at < ?2
+             ORDER BY started_at DESC",
         ) {
             Ok(s) => s,
             Err(_) => return Vec::new(),
         };
-        stmt.query_map([], |r| {
+        stmt.query_map(params![start, end], |r| {
             Ok(crate::stats::PlayHistoryRow {
                 track_id: r.get::<_, i64>(0)? as u64,
                 title: r.get(1)?,

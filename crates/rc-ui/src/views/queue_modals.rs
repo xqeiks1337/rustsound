@@ -46,6 +46,12 @@ pub fn attach_track_context_menu(
             ));
             ui.close();
         }
+        if track.is_local()
+            && ui.button(loc("Keep a copy in Offline", "Сохранить копию в офлайне")).clicked()
+        {
+            hub.save_local_tracks_offline(audio, vec![track.clone()]);
+            ui.close();
+        }
         if !track.is_local() {
             if ui
                 .button(loc("Add to Playlist...", "Добавить в плейлист..."))
@@ -155,6 +161,55 @@ pub fn attach_track_context_menu(
             }
         }
     });
+}
+
+pub(super) fn render_download_status(
+    ui: &mut Ui,
+    hub: &mut DataHub,
+    audio: &Arc<AudioEngine>,
+    snap: &PlaybackSnapshot,
+    secondary: Color32,
+) {
+    let progress = &snap.download_progress;
+    if progress.active {
+        let title = if progress.cancel_requested {
+            loc("Stopping after this track", "Остановка после текущего трека")
+        } else if progress.paused_for_game {
+            loc("Downloads suspended during the game", "Загрузки приостановлены на время игры")
+        } else if progress.paused {
+            loc("Paused after this track", "Пауза после текущего трека")
+        } else {
+            loc("Downloading", "Загрузка")
+        };
+        ui.label(txt_med(title, 13.0, secondary));
+        ui.add(egui::ProgressBar::new(progress.completed as f32 / progress.total.max(1) as f32)
+            .text(format!("{} / {}", progress.completed, progress.total)));
+        if !progress.current_title.is_empty() {
+            ui.add(egui::Label::new(txt_reg(&progress.current_title, 12.0, secondary)).truncate());
+        }
+        if !progress.cancel_requested {
+            ui.horizontal_wrapped(|ui| {
+                let toggle = if progress.paused {
+                    loc("Resume", "Продолжить")
+                } else {
+                    loc("Pause after this track", "Пауза после текущего трека")
+                };
+                if ui.button(toggle).clicked() {
+                    audio.pause_batch_download(!progress.paused);
+                }
+                if ui.button(loc("Cancel queue", "Отменить очередь")).clicked() {
+                    audio.cancel_batch_download();
+                }
+            });
+        }
+    } else if progress.failed > 0 {
+        ui.horizontal_wrapped(|ui| {
+            ui.label(format!("{} · {}", loc("Failed downloads", "Ошибки загрузки"), progress.failed));
+            if ui.button(loc("Retry", "Повторить")).clicked() {
+                hub.retry_offline_downloads(audio);
+            }
+        });
+    }
 }
 
 /// Interactive Queue list with Up/Down reorder, Remove, Jump, Clear, and Batch Download Progress bar!
@@ -273,7 +328,7 @@ pub fn render_interactive_queue(
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if ui
                     .add(
-                        egui::Button::new(txt_reg(loc("Clear", "Очистить"), 11.0, text_secondary))
+                        egui::Button::new(txt_reg(loc("Clear upcoming", "Очистить следующие"), 11.0, text_secondary))
                             .frame(false),
                     )
                     .clicked()

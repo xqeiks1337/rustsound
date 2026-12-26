@@ -116,7 +116,9 @@ pub enum AsyncMessage {
     LikeIdsHydrated(u64, HashSet<u64>, bool),
     PlaylistsLoaded(u64, Result<Vec<Playlist>, String>),
     HistoryLoaded(Result<Vec<Track>, String>),
-    SearchLoaded(String, Result<SearchResults, String>),
+    SearchLoaded(u64, String, Result<SearchResults, String>),
+    LocalSearchLoaded(u64, Vec<Track>),
+    OfflineFilesChecked(Result<(usize, usize, usize), String>),
     LiveSearchLoaded(u64, String, Result<SearchResults, String>),
     ResolvedUrlLoaded(Result<ResolvedEntity, String>),
     ArtistLoaded(u64, Result<ArtistPage, String>),
@@ -228,6 +230,8 @@ fn lyrics_version_offset_key(lyrics: &rc_core::TrackLyrics) -> String {
     )
 }
 
+type OfflineFilterCache = (String, bool, Arc<Vec<Track>>, Arc<Vec<u64>>);
+
 /// Центральное состояние данных SoundCloud для обоих режимов UI.
 pub struct DataHub {
     pub rt: Handle,
@@ -318,10 +322,18 @@ pub struct DataHub {
     history_arc: Arc<Vec<Track>>,
     pub offline: Vec<OfflineTrackEntry>,
     offline_queue_arc: Arc<Vec<Track>>,
+    offline_sizes: Arc<Vec<u64>>,
+    pub offline_total_bytes: u64,
+    pub offline_filter: String,
+    pub offline_sort_by_size: bool,
+    offline_filter_cache: Option<OfflineFilterCache>,
     pub local_tracks: Vec<Track>,
     local_tracks_arc: Arc<Vec<Track>>,
     local_scan: u64,
     pub search_results: SearchResults,
+    pub library_search_results: Arc<Vec<Track>>,
+    search_task: Option<tokio::task::JoinHandle<()>>,
+    search_seq: u64,
     pub current_track_detail: Option<Arc<Track>>,
     pub current_artist: Option<Arc<ArtistPage>>,
     current_artist_id: Option<u64>,
@@ -411,16 +423,20 @@ pub struct DataHub {
     update_inbox_rx: std::sync::mpsc::Receiver<UpdateEvent>,
     last_update_check: Option<Instant>,
     pub show_whats_new: bool,
+    pub graphics_backend: String,
 }
 
 impl DataHub {
     pub fn new(rt: Handle, api: Arc<SoundCloudApi>) -> Self {
+        let graphics_backend = api.storage().get_json("graphics_backend_v1").unwrap_or_else(|| "auto".to_owned());
         let liked_ids = api.account_social_ids(SocialKind::Like);
         let followed_ids = api.account_social_ids(SocialKind::Follow);
         let reposted_ids = api.account_social_ids(SocialKind::Repost);
         let offline = api.storage().list_offline_tracks();
         let offline_queue_arc =
             Arc::new(offline.iter().map(|e| e.track.clone()).collect::<Vec<_>>());
+        let offline_sizes: Vec<u64> = offline.iter().map(|entry| entry.file_size_bytes).collect();
+        let offline_total_bytes = offline_sizes.iter().copied().sum();
         let (local_playlists, local_playlists_corrupt_error) =
             match api.storage().load_local_playlists_checked() {
                 Ok(list) => (list, None),
@@ -560,10 +576,18 @@ impl DataHub {
             history_arc: Arc::new(Vec::new()),
             offline,
             offline_queue_arc,
+            offline_sizes: Arc::new(offline_sizes),
+            offline_total_bytes,
+            offline_filter: String::new(),
+            offline_sort_by_size: false,
+            offline_filter_cache: None,
             local_tracks: Vec::new(),
             local_tracks_arc: Arc::new(Vec::new()),
             local_scan: 0,
             search_results: SearchResults::default(),
+            library_search_results: Arc::default(),
+            search_task: None,
+            search_seq: 0,
             current_track_detail: None,
             current_artist: None,
             current_artist_id: None,
@@ -638,6 +662,7 @@ impl DataHub {
             update_inbox_rx,
             last_update_check: None,
             show_whats_new: false,
+            graphics_backend,
         };
 
         let net = hub.api.net();
@@ -704,19 +729,9 @@ impl DataHub {
         {
             return Arc::clone(cached);
         }
-        let mut list: Vec<Track> = self
-            .likes
-            .iter()
-            .filter(|t| {
-                q_low.is_empty()
-                    || t.title.to_lowercase().contains(&q_low)
-                    || t.user.display_name().to_lowercase().contains(&q_low)
-                    || t.genre
-                        .as_deref()
-                        .unwrap_or("")
-                        .to_lowercase()
-                        .contains(&q_low)
-            })
+        let query = crate::search::TrackQuery::new(&q_low);
+        let mut list: Vec<Track> = self.likes.iter()
+            .filter(|track| query.score(track) > 0)
             .cloned()
             .collect();
         match sort {
@@ -749,12 +764,9 @@ impl DataHub {
         let filtered: Vec<Track> = if q_low.is_empty() {
             pl.tracks.clone()
         } else {
-            pl.tracks
-                .iter()
-                .filter(|t| {
-                    t.title.to_lowercase().contains(&q_low)
-                        || t.user.display_name().to_lowercase().contains(&q_low)
-                })
+            let query = crate::search::TrackQuery::new(&q_low);
+            pl.tracks.iter()
+                .filter(|track| query.score(track) > 0)
                 .cloned()
                 .collect()
         };
@@ -769,6 +781,35 @@ impl DataHub {
 
     pub fn offline_queue_arc(&self) -> Arc<Vec<Track>> {
         Arc::clone(&self.offline_queue_arc)
+    }
+
+    pub fn offline_visible_tracks(&mut self) -> (Arc<Vec<Track>>, Arc<Vec<u64>>) {
+        let search = self.offline_filter.trim();
+        let by_size = self.offline_sort_by_size;
+        if search.is_empty() && !by_size {
+            return (Arc::clone(&self.offline_queue_arc), Arc::clone(&self.offline_sizes));
+        }
+        if let Some((cached, sorted, tracks, sizes)) = &self.offline_filter_cache
+            && cached == search && *sorted == by_size
+        {
+            return (Arc::clone(tracks), Arc::clone(sizes));
+        }
+        let query = crate::search::TrackQuery::new(search);
+        let mut matches: Vec<_> = self.offline.iter().filter(|entry| query.score(&entry.track) > 0).collect();
+        if by_size {
+            matches.sort_by_key(|entry| std::cmp::Reverse(entry.file_size_bytes));
+        }
+        let tracks = Arc::new(matches.iter().map(|entry| entry.track.clone()).collect());
+        let sizes = Arc::new(matches.iter().map(|entry| entry.file_size_bytes).collect());
+        self.offline_filter_cache = Some((search.to_owned(), by_size, Arc::clone(&tracks), Arc::clone(&sizes)));
+        (tracks, sizes)
+    }
+
+    fn rebuild_offline_cache(&mut self) {
+        self.offline_queue_arc = Arc::new(self.offline.iter().map(|entry| entry.track.clone()).collect());
+        self.offline_sizes = Arc::new(self.offline.iter().map(|entry| entry.file_size_bytes).collect());
+        self.offline_total_bytes = self.offline_sizes.iter().copied().sum();
+        self.offline_filter_cache = None;
     }
 
     pub fn local_tracks_arc(&self) -> Arc<Vec<Track>> {
@@ -1237,8 +1278,25 @@ impl DataHub {
                     self.history_arc = Arc::new(h);
                 }
             }
-            AsyncMessage::SearchLoaded(query, res) => {
-                if self.search_query.trim() != query {
+            AsyncMessage::LocalSearchLoaded(seq, library) => {
+                if seq == self.search_seq {
+                    self.library_search_results = Arc::new(library);
+                }
+            }
+            AsyncMessage::OfflineFilesChecked(report) => {
+                let message = match report {
+                    Ok((available, missing, changed)) => format!(
+                        "{} {available} · {} {missing} · {} {changed}",
+                        loc("Files available", "Доступно"),
+                        loc("Missing", "Отсутствуют"),
+                        loc("Changed or unreadable", "Изменены или нечитаемы"),
+                    ),
+                    Err(_) => loc("Could not check offline files", "Не удалось проверить офлайн-файлы").to_owned(),
+                };
+                self.push_toast(message);
+            }
+            AsyncMessage::SearchLoaded(seq, query, res) => {
+                if seq != self.search_seq || self.search_query.trim() != query {
                     return;
                 }
                 self.loading_search = false;
@@ -1297,9 +1355,8 @@ impl DataHub {
                 }
             }
             AsyncMessage::OfflineListLoaded(entries) => {
-                self.offline_queue_arc =
-                    Arc::new(entries.iter().map(|e| e.track.clone()).collect());
                 self.offline = entries;
+                self.rebuild_offline_cache();
             }
             AsyncMessage::LikeIdsHydrated(account_id, ids, complete) => {
                 self.loading_like_ids = false;
@@ -1966,11 +2023,13 @@ impl DataHub {
     /// выбранный (или системный по умолчанию) браузер с встроенным обходом.
     pub fn submit_email_or_cookie(&mut self) {
         let trimmed = self.auth_email_input.trim().to_string();
-        if !trimmed.is_empty()
-            && !trimmed.contains('@')
-            && !trimmed.contains("soundcloud.com")
-            && rc_core::parse_oauth_token_input(&trimmed).is_some()
-        {
+        let input_kind = trimmed.to_ascii_lowercase();
+        let explicit_token = input_kind.contains("oauth_token=")
+            || input_kind.starts_with("authorization:")
+            || input_kind.starts_with("oauth ")
+            || input_kind.starts_with("bearer ")
+            || input_kind.starts_with("2-");
+        if explicit_token && rc_core::parse_oauth_token_input(&trimmed).is_some() {
             self.token_input = trimmed;
             self.auth_email_input.clear();
             self.submit_manual_token();
@@ -2188,7 +2247,9 @@ impl DataHub {
         self.comments.clear();
         self.comments_pending.clear();
         self.waveforms_pending.clear();
+        self.cancel_search();
         self.search_results = SearchResults::default();
+        self.library_search_results = Arc::default();
         self.live_search_results = SearchResults::default();
         self.live_search_sent_query.clear();
         self.live_search_last_edit = None;
@@ -2794,6 +2855,41 @@ impl DataHub {
         });
     }
 
+    fn reload_offline_on_finish(&self) -> impl FnOnce(usize, usize, bool) + Send + 'static {
+        let inbox = self.global_inbox.clone();
+        let storage = self.api.storage();
+        let runtime = self.rt.clone();
+        move |_, _, _| {
+            runtime.spawn_blocking(move || {
+                inbox.send(AsyncMessage::OfflineListLoaded(storage.list_offline_tracks()));
+            });
+        }
+    }
+
+    pub fn save_local_tracks_offline(&mut self, audio: &Arc<rc_audio::AudioEngine>, tracks: Vec<Track>) {
+        let tracks = tracks.into_iter().filter(Track::is_local).collect();
+        if !audio.download_batch_offline(tracks, self.reload_offline_on_finish()) {
+            self.push_toast(loc("Already saved or another batch is active", "Уже сохранено или есть активная очередь"));
+        }
+    }
+
+    pub fn retry_offline_downloads(&mut self, audio: &Arc<rc_audio::AudioEngine>) {
+        if !audio.retry_batch_download(self.reload_offline_on_finish()) {
+            self.push_toast(loc("No downloads to retry", "Нет загрузок для повтора"));
+        }
+    }
+
+    pub fn verify_offline_files(&self) {
+        let storage = self.api.storage();
+        let inbox = self.global_inbox.clone();
+        self.rt.spawn_blocking(move || {
+            inbox.send(AsyncMessage::OfflineFilesChecked(
+                storage.verify_offline_files().map_err(|error| error.to_string()),
+            ));
+            inbox.send(AsyncMessage::OfflineListLoaded(storage.list_offline_tracks()));
+        });
+    }
+
     pub fn reload_offline_list(&mut self) {
         let storage = self.api.storage();
         let inbox = self.global_inbox.clone();
@@ -2814,8 +2910,7 @@ impl DataHub {
         match self.api.storage().remove_offline_track(track_id) {
             Ok(()) => {
                 self.offline.retain(|e| e.track.id != track_id);
-                self.offline_queue_arc =
-                    Arc::new(self.offline.iter().map(|e| e.track.clone()).collect());
+                self.rebuild_offline_cache();
                 if size_bytes > 0 {
                     let mb = size_bytes as f64 / (1024.0 * 1024.0);
                     self.push_toast(format!(
@@ -2842,7 +2937,15 @@ impl DataHub {
         }
     }
 
+    fn cancel_search(&mut self) {
+        self.search_seq = self.search_seq.wrapping_add(1);
+        if let Some(task) = self.search_task.take() {
+            task.abort();
+        }
+    }
+
     pub fn notify_search_edited(&mut self) {
+        self.cancel_search();
         self.loading_search = false;
         let q = self.search_query.trim();
         if q.chars().count() < 2 {
@@ -2889,7 +2992,9 @@ impl DataHub {
             task.abort();
         }
         self.live_search_task = Some(self.rt.spawn(async move {
-            let res = api.search(&q, 7).await.map_err(|e| e.to_string());
+            let res = crate::search::search_cloud(&api, &q, true)
+                .await
+                .map_err(|e| e.to_string());
             inbox.send(AsyncMessage::LiveSearchLoaded(seq, q, res));
         }));
     }
@@ -2915,15 +3020,31 @@ impl DataHub {
                 let _ = st.push_search_history(&q_hist);
             });
         }
+        self.cancel_search();
         self.show_search_preview = false;
+        self.live_search_last_edit = None;
+        self.live_search_loading = false;
+        if let Some(task) = self.live_search_task.take() {
+            task.abort();
+        }
         self.navigate_to(NavPage::Search);
         self.loading_search = true;
+        self.search_results = SearchResults::default();
+        self.library_search_results = Arc::default();
+        let seq = self.search_seq;
         let api = self.api.clone();
         let inbox = self.inbox.clone();
-        self.rt.spawn(async move {
-            let res = api.search(&q, 30).await.map_err(|e| e.to_string());
-            inbox.send(AsyncMessage::SearchLoaded(q, res));
+        let sources = [self.offline_queue_arc(), self.local_tracks_arc()];
+        let query = q.clone();
+        let local_inbox = self.inbox.clone();
+        self.rt.spawn_blocking(move || {
+            let library = crate::search::library_matches(&query, sources, 30);
+            local_inbox.send(AsyncMessage::LocalSearchLoaded(seq, library));
         });
+        self.search_task = Some(self.rt.spawn(async move {
+            let result = crate::search::search_cloud(&api, &q, false).await.map_err(|e| e.to_string());
+            inbox.send(AsyncMessage::SearchLoaded(seq, q, result));
+        }));
     }
 
     pub fn resolve_and_open_url(&mut self, url: &str) {

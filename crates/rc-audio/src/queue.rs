@@ -12,7 +12,8 @@ pub struct QueueEntry {
 /// explicit "Play Next" priority entries, and unified next-track planning for prebuffer/crossfade.
 #[derive(Debug, Clone)]
 pub struct QueueState {
-    entries: Vec<QueueEntry>,
+    // IDs are parallel to the shared track list and distinguish duplicates.
+    entry_ids: Vec<u64>,
     tracks_arc: Arc<Vec<Track>>,
     current_index: usize,
     next_entry_id: u64,
@@ -30,26 +31,11 @@ impl Default for QueueState {
 
 impl QueueState {
     pub fn new(tracks: Vec<Track>, start_index: usize, shuffle: bool) -> Self {
-        let mut next_id = 1u64;
-        let entries: Vec<QueueEntry> = tracks
-            .iter()
-            .cloned()
-            .map(|track| {
-                let id = next_id;
-                next_id += 1;
-                QueueEntry {
-                    entry_id: id,
-                    track,
-                }
-            })
-            .collect();
-        let current_index = if entries.is_empty() {
-            0
-        } else {
-            start_index.min(entries.len() - 1)
-        };
+        let next_id = tracks.len() as u64 + 1;
+        let entry_ids = (1..next_id).collect();
+        let current_index = start_index.min(tracks.len().saturating_sub(1));
         Self {
-            entries,
+            entry_ids,
             tracks_arc: Arc::new(tracks),
             current_index,
             next_entry_id: next_id,
@@ -60,16 +46,12 @@ impl QueueState {
         }
     }
 
-    fn rebuild_arc(&mut self) {
-        self.tracks_arc = Arc::new(self.entries.iter().map(|e| e.track.clone()).collect());
-    }
-
     pub fn len(&self) -> usize {
-        self.entries.len()
+        self.entry_ids.len()
     }
 
     pub fn is_empty(&self) -> bool {
-        self.entries.is_empty()
+        self.entry_ids.is_empty()
     }
 
     pub fn current_index(&self) -> usize {
@@ -85,15 +67,45 @@ impl QueueState {
     }
 
     pub fn current_track(&self) -> Option<&Track> {
-        self.entries.get(self.current_index).map(|e| &e.track)
+        self.tracks_arc.get(self.current_index)
     }
 
     pub fn current_entry_id(&self) -> Option<u64> {
-        self.entries.get(self.current_index).map(|e| e.entry_id)
+        self.entry_ids.get(self.current_index).copied()
     }
 
     pub fn get(&self, idx: usize) -> Option<&Track> {
-        self.entries.get(idx).map(|e| &e.track)
+        self.tracks_arc.get(idx)
+    }
+
+    pub(crate) fn saved_shuffle_state(&self) -> (Vec<usize>, Vec<usize>, Vec<usize>) {
+        if self.shuffle_played_entries.is_empty() && self.shuffle_history.is_empty()
+            && self.priority_next.is_empty()
+        {
+            return (Vec::new(), Vec::new(), Vec::new());
+        }
+        let indices: std::collections::HashMap<u64, usize> = self.entry_ids.iter()
+            .enumerate().map(|(index, &id)| (id, index)).collect();
+        let index = |id: &u64| indices.get(id).copied();
+        (
+            self.shuffle_played_entries.iter().filter_map(index).collect(),
+            self.shuffle_history.iter().filter_map(index).collect(),
+            self.priority_next.iter().filter_map(index).collect(),
+        )
+    }
+
+    pub(crate) fn restore_shuffle_state(
+        &mut self,
+        played: Vec<usize>,
+        history: Vec<usize>,
+        priority: Vec<usize>,
+    ) {
+        let id = |index: usize| self.entry_ids.get(index).copied();
+        self.shuffle_played_entries = played.into_iter().filter_map(id).collect();
+        self.shuffle_history = history.into_iter().filter_map(id).collect();
+        self.priority_next = priority.into_iter()
+            .filter(|&index| index != self.current_index)
+            .filter_map(id).collect();
     }
 
     pub fn replace_all(&mut self, tracks: Vec<Track>, start_index: usize) {
@@ -112,31 +124,25 @@ impl QueueState {
         self.shuffle_history.clear();
     }
 
-    fn alloc_entry(&mut self, track: Track) -> QueueEntry {
+    fn alloc_entry_id(&mut self) -> u64 {
         let id = self.next_entry_id;
-        self.next_entry_id = self.next_entry_id.wrapping_add(1).max(1);
-        QueueEntry {
-            entry_id: id,
-            track,
-        }
+        self.next_entry_id = id.wrapping_add(1).max(1);
+        id
     }
 
-    /// Inserts `track` right after the current track AND prioritizes it in `priority_next`
-    /// so it ALWAYS plays next even when Shuffle is active (and even if that track ID played earlier).
+    /// Inserts a track after the current track and gives it priority in shuffle.
     pub fn enqueue_next(&mut self, track: Track) {
-        let entry = self.alloc_entry(track);
-        let eid = entry.entry_id;
-        if self.entries.is_empty() {
-            self.entries.push(entry);
+        let id = self.alloc_entry_id();
+        if self.entry_ids.is_empty() {
+            self.entry_ids.push(id);
+            Arc::make_mut(&mut self.tracks_arc).push(track);
             self.current_index = 0;
         } else {
-            // Insert right after current_index + any already-queued priority items so repeated
-            // "Play Next" calls stack predictably (newest plays immediately next).
-            let insert_at = (self.current_index + 1).min(self.entries.len());
-            self.entries.insert(insert_at, entry);
-            self.priority_next.push_front(eid);
+            let at = (self.current_index + 1).min(self.entry_ids.len());
+            self.entry_ids.insert(at, id);
+            Arc::make_mut(&mut self.tracks_arc).insert(at, track);
+            self.priority_next.push_front(id);
         }
-        self.rebuild_arc();
     }
 
     /// Inserts a batch of tracks (e.g., Track Radio recommendations `[B, C, D]`) right after
@@ -145,73 +151,76 @@ impl QueueState {
         if tracks.is_empty() {
             return;
         }
-        if self.entries.is_empty() {
+        if self.entry_ids.is_empty() {
             self.replace_all(tracks, 0);
             return;
         }
-        let insert_at = (self.current_index + 1).min(self.entries.len());
-        let new_entries: Vec<QueueEntry> =
-            tracks.into_iter().map(|t| self.alloc_entry(t)).collect();
-        self.entries.splice(insert_at..insert_at, new_entries);
-        self.rebuild_arc();
+        let insert_at = self.priority_next.iter()
+            .filter_map(|&id| self.find_index_by_entry_id(id))
+            .fold(self.current_index + 1, |next, index| next.max(index + 1))
+            .min(self.entry_ids.len());
+        let ids: Vec<_> = (0..tracks.len()).map(|_| self.alloc_entry_id()).collect();
+        self.entry_ids.splice(insert_at..insert_at, ids);
+        Arc::make_mut(&mut self.tracks_arc).splice(insert_at..insert_at, tracks);
     }
 
     pub fn enqueue_end(&mut self, track: Track) {
-        let entry = self.alloc_entry(track);
-        self.entries.push(entry);
-        self.rebuild_arc();
+        let id = self.alloc_entry_id();
+        self.entry_ids.push(id);
+        Arc::make_mut(&mut self.tracks_arc).push(track);
     }
 
     pub fn extend_end(&mut self, tracks: Vec<Track>) {
         if tracks.is_empty() {
             return;
         }
-        for t in tracks {
-            let entry = self.alloc_entry(t);
-            self.entries.push(entry);
+        self.entry_ids.reserve(tracks.len());
+        for _ in 0..tracks.len() {
+            let id = self.alloc_entry_id();
+            self.entry_ids.push(id);
         }
-        self.rebuild_arc();
+        Arc::make_mut(&mut self.tracks_arc).extend(tracks);
     }
 
     pub fn trim_front(&mut self, count: usize) {
-        if count == 0 || count >= self.entries.len() {
+        if count == 0 || count >= self.entry_ids.len() {
             return;
         }
-        let removed: HashSet<u64> = self
-            .entries
-            .drain(..count)
-            .map(|e| e.entry_id)
-            .collect();
+        let removed: HashSet<_> = self.entry_ids.drain(..count).collect();
+        Arc::make_mut(&mut self.tracks_arc).drain(..count);
         self.current_index = self.current_index.saturating_sub(count);
         self.shuffle_played_entries.retain(|id| !removed.contains(id));
         self.shuffle_history.retain(|id| !removed.contains(id));
         self.priority_next.retain(|id| !removed.contains(id));
-        self.rebuild_arc();
+
     }
 
     pub fn remove_at(&mut self, idx: usize) -> bool {
-        if idx >= self.entries.len() || idx == self.current_index {
+        if idx >= self.entry_ids.len() || idx == self.current_index {
             return false;
         }
-        let removed = self.entries.remove(idx);
+        let removed = self.entry_ids.remove(idx);
+        Arc::make_mut(&mut self.tracks_arc).remove(idx);
         if idx < self.current_index {
             self.current_index = self.current_index.saturating_sub(1);
         }
-        self.shuffle_played_entries.remove(&removed.entry_id);
-        self.shuffle_history.retain(|&id| id != removed.entry_id);
-        self.priority_next.retain(|&id| id != removed.entry_id);
-        self.rebuild_arc();
+        self.shuffle_played_entries.remove(&removed);
+        self.shuffle_history.retain(|&id| id != removed);
+        self.priority_next.retain(|&id| id != removed);
+
         true
     }
 
     pub fn move_item(&mut self, from: usize, to: usize) -> bool {
-        if from >= self.entries.len() || to >= self.entries.len() || from == to {
+        if from >= self.entry_ids.len() || to >= self.entry_ids.len() || from == to {
             return false;
         }
-        let item = self.entries.remove(from);
-        // An explicit drag supersedes a previous Play Next request.
-        self.priority_next.retain(|id| *id != item.entry_id);
-        self.entries.insert(to, item);
+        let id = self.entry_ids.remove(from);
+        self.priority_next.retain(|entry_id| *entry_id != id);
+        self.entry_ids.insert(to, id);
+        let tracks = Arc::make_mut(&mut self.tracks_arc);
+        let track = tracks.remove(from);
+        tracks.insert(to, track);
         if self.current_index == from {
             self.current_index = to;
         } else if from < self.current_index && to >= self.current_index {
@@ -219,27 +228,28 @@ impl QueueState {
         } else if from > self.current_index && to <= self.current_index {
             self.current_index += 1;
         }
-        self.rebuild_arc();
+
         true
     }
 
     pub fn clear_upcoming(&mut self) {
-        if self.entries.len() <= 1 {
-            return;
+        let keep = (self.current_index + 1).min(self.entry_ids.len());
+        let removed: HashSet<_> = self.entry_ids.drain(keep..).collect();
+        if !removed.is_empty() {
+            Arc::make_mut(&mut self.tracks_arc).truncate(keep);
         }
-        if let Some(cur) = self.entries.get(self.current_index).cloned() {
-            let cur_id = cur.entry_id;
-            self.entries = vec![cur];
-            self.current_index = 0;
-            self.shuffle_played_entries.retain(|&id| id == cur_id);
-            self.shuffle_history.clear();
-            self.priority_next.clear();
-            self.rebuild_arc();
+        self.shuffle_played_entries.retain(|id| !removed.contains(id));
+        if self.shuffle {
+            self.shuffle_played_entries.extend(
+                self.entry_ids[..self.current_index.min(keep)].iter().copied(),
+            );
         }
+        self.shuffle_history.retain(|id| !removed.contains(id));
+        self.priority_next.clear();
     }
 
     pub fn jump_to(&mut self, idx: usize) -> Option<Track> {
-        if idx >= self.entries.len() {
+        if idx >= self.entry_ids.len() {
             return None;
         }
         if let Some(cur_id) = self.current_entry_id()
@@ -251,13 +261,13 @@ impl QueueState {
             }
         }
         self.current_index = idx;
-        let eid = self.entries[idx].entry_id;
+        let eid = self.entry_ids[idx];
         self.priority_next.retain(|&id| id != eid);
-        Some(self.entries[idx].track.clone())
+        Some(self.tracks_arc[idx].clone())
     }
 
     pub fn can_advance(&self, wave: bool, repeat_all: bool) -> bool {
-        !self.entries.is_empty() && ((!wave && repeat_all)
+        !self.entry_ids.is_empty() && ((!wave && repeat_all)
             || if self.shuffle && !wave {
                 self.has_unplayed_shuffle_track()
             } else {
@@ -270,27 +280,27 @@ impl QueueState {
             return true;
         }
         let current = self.current_entry_id();
-        self.entries.iter().any(|entry| {
-            Some(entry.entry_id) != current && !self.shuffle_played_entries.contains(&entry.entry_id)
+        self.entry_ids.iter().any(|entry| {
+            Some(*entry) != current && !self.shuffle_played_entries.contains(entry)
         })
     }
 
     fn push_history(&mut self, entry_id: u64) {
         if self.shuffle_history.last().copied() != Some(entry_id) {
             self.shuffle_history.push(entry_id);
-            if self.shuffle_history.len() > self.entries.len().max(256) {
+            if self.shuffle_history.len() > self.entry_ids.len().max(256) {
                 self.shuffle_history.remove(0);
             }
         }
     }
 
     fn find_index_by_entry_id(&self, entry_id: u64) -> Option<usize> {
-        self.entries.iter().position(|e| e.entry_id == entry_id)
+        self.entry_ids.iter().position(|&id| id == entry_id)
     }
 
     /// Deterministically previews the next track index (when predictable) for prebuffering & crossfade.
     pub fn peek_next_index(&self, personal_wave: bool, repeat_all: bool) -> Option<usize> {
-        if self.entries.is_empty() {
+        if self.entry_ids.is_empty() {
             return None;
         }
         for &eid in &self.priority_next {
@@ -301,13 +311,29 @@ impl QueueState {
         if self.shuffle && !personal_wave {
             return None;
         }
-        if self.current_index + 1 < self.entries.len() {
+        if self.current_index + 1 < self.entry_ids.len() {
             Some(self.current_index + 1)
-        } else if repeat_all && !personal_wave && self.entries.len() > 1 {
+        } else if repeat_all && !personal_wave && self.entry_ids.len() > 1 {
             Some(0)
         } else {
             None
         }
+    }
+
+    pub(crate) fn shuffle_next_index(&self, seed: usize) -> Option<usize> {
+        let cur = self.current_entry_id()?;
+        let restart = !self.has_unplayed_shuffle_track();
+        let candidates = || {
+            self.entry_ids.iter().enumerate().filter(|(_, entry)| {
+                **entry != cur
+                    && (restart || !self.shuffle_played_entries.contains(*entry))
+            })
+        };
+        let count = candidates().count();
+        if count == 0 {
+            return None;
+        }
+        candidates().nth(seed % count).map(|(index, _)| index)
     }
 
     /// Advances to the next track respecting:
@@ -315,7 +341,7 @@ impl QueueState {
     /// 2. Shuffle unplayed pool (pushing current entry onto `shuffle_history` so "Prev" goes back accurately!).
     /// 3. Linear order otherwise.
     pub fn advance_next(&mut self, personal_wave: bool, seed: usize) -> Option<Track> {
-        if self.entries.is_empty() {
+        if self.entry_ids.is_empty() {
             return None;
         }
         if let Some(cur_id) = self.current_entry_id() {
@@ -329,38 +355,30 @@ impl QueueState {
                     self.shuffle_played_entries.insert(cur_id);
                 }
                 self.current_index = idx;
-                return Some(self.entries[idx].track.clone());
+                return Some(self.tracks_arc[idx].clone());
             }
         }
 
         // 2. Shuffle mode (unless in linear personal wave).
-        if self.shuffle && !personal_wave && self.entries.len() > 1 {
-            let cur_id = self.entries[self.current_index].entry_id;
-            if !self.has_unplayed_shuffle_track() {
-                self.shuffle_played_entries.clear();
+        if self.shuffle && !personal_wave && self.entry_ids.len() > 1 {
+            let cur_id = self.entry_ids[self.current_index];
+            let restart = !self.has_unplayed_shuffle_track();
+            if let Some(index) = self.shuffle_next_index(seed) {
+                if restart {
+                    self.shuffle_played_entries.clear();
+                }
+                self.shuffle_played_entries.insert(cur_id);
+                self.current_index = index;
             }
-            self.shuffle_played_entries.insert(cur_id);
-            let candidates: Vec<usize> = self
-                .entries
-                .iter()
-                .enumerate()
-                .filter(|(_, e)| !self.shuffle_played_entries.contains(&e.entry_id))
-                .map(|(idx, _)| idx)
-                .collect();
-            self.current_index = if candidates.is_empty() {
-                (self.current_index + 1) % self.entries.len()
-            } else {
-                candidates[seed % candidates.len()]
-            };
         } else {
-            self.current_index = (self.current_index + 1) % self.entries.len();
+            self.current_index = (self.current_index + 1) % self.entry_ids.len();
         }
-        Some(self.entries[self.current_index].track.clone())
+        Some(self.tracks_arc[self.current_index].clone())
     }
 
     /// Steps backward: in shuffle mode, pops actual visited history first; otherwise steps to previous index.
     pub fn step_prev(&mut self) -> Option<Track> {
-        if self.entries.is_empty() {
+        if self.entry_ids.is_empty() {
             return None;
         }
         if self.shuffle {
@@ -370,16 +388,16 @@ impl QueueState {
                         self.shuffle_played_entries.remove(&cur_id);
                     }
                     self.current_index = idx;
-                    return Some(self.entries[idx].track.clone());
+                    return Some(self.tracks_arc[idx].clone());
                 }
             }
         }
         if self.current_index == 0 {
-            self.current_index = self.entries.len() - 1;
+            self.current_index = self.entry_ids.len() - 1;
         } else {
             self.current_index -= 1;
         }
-        Some(self.entries[self.current_index].track.clone())
+        Some(self.tracks_arc[self.current_index].clone())
     }
 }
 
@@ -415,6 +433,12 @@ pub fn classify_playback_error(err: &str) -> RecoveryFailureKind {
         || low.contains("connection refused")
         || low.contains("connection reset")
         || low.contains("network is unreachable")
+        || low.contains("network unreachable")
+        || low.contains("connection aborted")
+        || low.contains("broken pipe")
+        || low.contains("os error 10051")
+        || low.contains("os error 10054")
+        || low.contains("os error 101")
     {
         return RecoveryFailureKind::NetworkDown;
     }
@@ -575,6 +599,32 @@ mod tests {
             next.id, 1,
             "explicit Play Next must play immediately even in shuffle mode"
         );
+    }
+
+    #[test]
+    fn radio_respects_priority_and_clear_keeps_previous_tracks() {
+        let mut q = QueueState::new(vec![mk_track(1, "A")], 0, false);
+        q.enqueue_next(mk_track(2, "X"));
+        q.insert_batch_after_current(vec![mk_track(3, "B"), mk_track(4, "C")]);
+        assert_eq!(q.advance_next(false, 0).unwrap().id, 2);
+        assert_eq!(q.peek_next_index(false, false), Some(2));
+        q.clear_upcoming();
+        assert_eq!(q.len(), 2);
+        assert_eq!(q.step_prev().unwrap().id, 1);
+    }
+
+    #[test]
+    fn saved_shuffle_order_preserves_duplicate_track_entries_and_priority() {
+        let mut q = QueueState::new(vec![mk_track(1, "A"), mk_track(2, "B")], 0, true);
+        q.jump_to(1);
+        q.enqueue_next(mk_track(1, "A"));
+        let (played, history, priority) = q.saved_shuffle_state();
+        let mut restored = QueueState::new(q.tracks_slice().to_vec(), q.current_index(), true);
+        restored.restore_shuffle_state(played, history, priority);
+        assert_eq!(restored.advance_next(false, 7).unwrap().id, 1);
+        assert_eq!(restored.current_index(), 2);
+        assert_eq!(restored.step_prev().unwrap().id, 2);
+        assert_eq!(restored.step_prev().unwrap().id, 1);
     }
 
     #[test]

@@ -42,3 +42,9 @@ __pycache__/
 *.env
 *.env.*
 /oauth-broker/config.local.*
+/artifacts/
+/dist/
+/.tmp-tg/
+/recordings/
+/release-public/
+powershell

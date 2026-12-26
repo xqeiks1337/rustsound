@@ -364,70 +364,36 @@ impl RustsoundApp {
             NavPage::Search,
             NavPage::Stats,
         ];
-        let animate = !self.hub.prefs.performance_profile.is_lite();
-        let dt = ui.input(|i| i.unstable_dt).clamp(0.001, 0.05);
+        let animate = self.hub.prefs.animations_enabled
+            && !self.hub.prefs.performance_profile.is_lite();
 
         let full_rect = ui.available_rect_before_wrap();
-        let spacing_y = ui.spacing().item_spacing.y;
-        let width = full_rect.width().max(32.0);
+        let stride = row_height + ui.spacing().item_spacing.y;
+        let settings_y = (full_rect.bottom() - row_height)
+            .max(full_rect.top() + stride * top_navs.len() as f32 + 4.0);
+        let rows = top_navs.into_iter().enumerate()
+            .map(|(index, nav)| (nav, full_rect.top() + stride * index as f32))
+            .chain(std::iter::once((NavPage::Settings, settings_y)));
+        let painter = ui.painter().with_clip_rect(full_rect.intersect(ui.clip_rect()));
 
-        // Precompute exact rects for all 7 top items + bottom Settings so the sliding active pill
-        // paints cleanly UNDERNEATH icons and labels!
-        let mut slot_rects: Vec<(NavPage, Rect)> = Vec::with_capacity(top_navs.len() + 1);
-        let mut y = full_rect.top();
-        for nav in top_navs {
-            let r = Rect::from_min_size(Pos2::new(full_rect.left(), y), Vec2::new(width, row_height));
-            slot_rects.push((nav, r));
-            y += row_height + spacing_y;
-        }
-        let settings_y = (full_rect.bottom() - row_height).max(y + 4.0);
-        let settings_rect = Rect::from_min_size(
-            Pos2::new(full_rect.left(), settings_y),
-            Vec2::new(width, row_height),
-        );
-        slot_rects.push((NavPage::Settings, settings_rect));
-
-        // Smoothly glide the active background pill to the selected nav row
-        if let Some((_, target_rect)) = slot_rects.iter().find(|(nav, _)| *nav == self.hub.page) {
-            let anim_id = egui::Id::unique(("sidebar_active_pill_v1", compact));
-            let prev: Option<(f32, f32)> = ui.ctx().data(|d| d.get_temp(anim_id));
-            let (cur_y, cur_h) = match prev {
-                Some((py, ph)) if animate => (
-                    crate::anim::exp_smooth(py, target_rect.top(), 19.0, dt),
-                    crate::anim::exp_smooth(ph, target_rect.height(), 19.0, dt),
-                ),
-                _ => (target_rect.top(), target_rect.height()),
-            };
-            let settled =
-                (cur_y - target_rect.top()).abs() < 0.35 && (cur_h - target_rect.height()).abs() < 0.35;
-            let final_y = if settled { target_rect.top() } else { cur_y };
-            let final_h = if settled { target_rect.height() } else { cur_h };
-            ui.ctx().data_mut(|d| d.insert_temp(anim_id, (final_y, final_h)));
-            if !settled {
-                ui.ctx()
-                    .request_repaint_after(std::time::Duration::from_millis(16));
-            }
-            let pill_rect = Rect::from_min_size(
-                Pos2::new(target_rect.left(), final_y),
-                Vec2::new(target_rect.width(), final_h),
-            );
-            let cr = CornerRadius::same(btn_round as u8);
-            ui.painter().rect_filled(pill_rect, cr, crate::kit::lerp_color(surface_hover, accent, 0.18));
-            ui.painter().rect_stroke(
-                pill_rect,
-                cr,
-                Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 20)),
-                egui::StrokeKind::Inside,
-            );
-        }
-
-        // Paint interactive hit areas, hover fills, and smoothly interpolated icons & labels on top
         let cr = CornerRadius::same(btn_round as u8);
         let mut clicked_nav: Option<NavPage> = None;
-        for (nav, r) in slot_rects {
+        for (nav, top) in rows {
+            let r = Rect::from_min_size(
+                Pos2::new(full_rect.left(), top),
+                Vec2::new(full_rect.width(), row_height),
+            );
+            let hit_rect = r.intersect(full_rect);
+            if !hit_rect.is_positive() {
+                continue;
+            }
             let label = nav.title();
             let active = self.hub.page == nav;
-            let resp = ui.interact(r, ui.scope_id().with(("gdk_row", nav as u8, compact)), Sense::click());
+            let resp = ui.interact(
+                hit_rect,
+                ui.scope_id().with(("gdk_row", nav as u8, compact)),
+                Sense::click(),
+            );
             if resp.hovered() {
                 ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
             }
@@ -452,14 +418,25 @@ impl RustsoundApp {
             } else {
                 0.0
             };
-            if hov_t > 0.01 {
+            if active {
+                let highlight = if compact {
+                    Rect::from_center_size(r.center(), Vec2::splat(row_height.min(r.width()).min(36.0)))
+                } else {
+                    r
+                };
+                painter.rect_filled(
+                    highlight,
+                    cr,
+                    crate::kit::lerp_color(surface_hover, accent, 0.18),
+                );
+            } else if hov_t > 0.01 {
                 let hover_fill = Color32::from_rgba_unmultiplied(
                     surface_btn.r(),
                     surface_btn.g(),
                     surface_btn.b(),
                     (surface_btn.a() as f32 * hov_t).round() as u8,
                 );
-                ui.painter().rect_filled(r, cr, hover_fill);
+                painter.rect_filled(r, cr, hover_fill);
             }
             let icon_col = crate::kit::lerp_color(
                 crate::kit::lerp_color(text_secondary, accent, hov_t),
@@ -468,7 +445,7 @@ impl RustsoundApp {
             );
             if compact {
                 let ir = Rect::from_center_size(r.center(), Vec2::splat(19.0));
-                draw_icon(ui.painter(), ir, crate::state::nav_page_icon(nav), icon_col);
+                draw_icon(&painter, ir, crate::state::nav_page_icon(nav), icon_col);
                 if resp.hovered() {
                     resp.clone().on_hover_text(&label);
                 }
@@ -477,13 +454,13 @@ impl RustsoundApp {
                     Pos2::new(r.left() + 20.0, r.center().y),
                     Vec2::splat(16.0),
                 );
-                draw_icon(ui.painter(), ir, crate::state::nav_page_icon(nav), icon_col);
+                draw_icon(&painter, ir, crate::state::nav_page_icon(nav), icon_col);
                 let txt_col = crate::kit::lerp_color(
                     crate::kit::lerp_color(text_secondary, text_primary, hov_t * 0.65),
                     text_primary,
                     act_t,
                 );
-                ui.painter().text(
+                painter.text(
                     Pos2::new(r.left() + 38.0, r.center().y),
                     Align2::LEFT_CENTER,
                     &label,
@@ -753,6 +730,7 @@ impl RustsoundApp {
             if matches!(
                 snap.playback_stage,
                 rc_audio::PlaybackStage::WaitingNetwork
+                    | rc_audio::PlaybackStage::Reconnecting
                     | rc_audio::PlaybackStage::DecodingAudio
                     | rc_audio::PlaybackStage::WaitingAudioDevice
                     | rc_audio::PlaybackStage::Error

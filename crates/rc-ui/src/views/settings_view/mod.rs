@@ -831,7 +831,12 @@ pub fn render_settings_view(
                                 .clicked()
                                 {
                                     let _ = std::fs::create_dir_all(&lang_dir);
-                                    let _ = std::process::Command::new("explorer").arg(&lang_dir).spawn();
+                                    if let Err(error) = crate::platform::open_directory(&lang_dir) {
+                                        hub.push_toast(format!(
+                                            "{}: {error}",
+                                            loc("Could not open folder", "Не удалось открыть папку")
+                                        ));
+                                    }
                                 }
                                 if pill_btn(
                                     ui,
@@ -1440,7 +1445,33 @@ pub fn render_settings_view(
                             }
 
                             ui.add_space(12.0);
-                            ui.label(txt_reg(loc("Performance Profile", "Профиль производительности"), 12.0, text_secondary));
+                            ui.horizontal(|ui| {
+                                ui.label(txt_reg(
+                                    loc("Performance Profile", "Профиль производительности"),
+                                    12.0,
+                                    text_secondary,
+                                ));
+                                let ram_gb = crate::views::onboarding::detect_system_ram_gb();
+                                if ram_gb > 0 {
+                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                        let p_accent = crate::views::onboarding::profile_accent(
+                                            hub.prefs.performance_profile,
+                                        );
+                                        Frame::new()
+                                            .fill(c32_with_alpha(p_accent, 22))
+                                            .stroke(Stroke::new(1.0, c32_with_alpha(p_accent, 72)))
+                                            .corner_radius(CornerRadius::same(8))
+                                            .inner_margin(Margin::symmetric(8, 2))
+                                            .show(ui, |ui| {
+                                                ui.label(txt_med(
+                                                    format!("{} · {ram_gb} ГБ RAM", hub.prefs.performance_profile.title()),
+                                                    10.5,
+                                                    text_primary,
+                                                ));
+                                            });
+                                    });
+                                }
+                            });
                             ui.add_space(4.0);
                             if segmented_bar(
                                 ui,
@@ -1463,7 +1494,30 @@ pub fn render_settings_view(
                                 hub.push_toast(format!("{}: {}", loc("Profile", "Профиль"), prof.title()));
                                 theme_changed = true;
                             }
-                            ui.add_space(6.0);
+                            let prof_now = hub.prefs.performance_profile;
+                            let prof_accent = crate::views::onboarding::profile_accent(prof_now);
+                            let prof_summary = match prof_now {
+                                PerformanceProfile::Classic => loc(
+                                    "60 FPS · covers up to 224 px · 32 textures · GPU Glass & live wave",
+                                    "60 FPS · обложки до 224 px · 32 текстуры · GPU-стекло и живая волна",
+                                ),
+                                PerformanceProfile::Lite => loc(
+                                    "30 FPS · covers up to 160 px · 24 textures · no heavy blur shaders",
+                                    "30 FPS · обложки до 160 px · 24 текстуры · без тяжёлых шейдеров blur",
+                                ),
+                                PerformanceProfile::UltraLite => loc(
+                                    "20 FPS · covers 64 px · 16 textures · flat minimal UI, lowest RAM",
+                                    "20 FPS · обложки 64 px · 16 текстур · плоский интерфейс, минимум ОЗУ",
+                                ),
+                            };
+                            ui.add_space(4.0);
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 6.0;
+                                let (dr, _) = ui.allocate_exact_size(Vec2::splat(6.0), Sense::hover());
+                                ui.painter().circle_filled(dr.center(), 3.0, prof_accent);
+                                ui.label(txt_reg(prof_summary, 11.0, text_secondary));
+                            });
+                            ui.add_space(8.0);
                             if pill_btn(
                                 ui,
                                 "replay_onboarding",
@@ -2607,10 +2661,12 @@ pub fn render_settings_view(
                                 8.0,
                             )
                             .clicked()
+                                && let Err(error) = crate::platform::open_directory(&paths.downloads_dir)
                             {
-                                let _ = std::process::Command::new("explorer")
-                                    .arg(&paths.downloads_dir)
-                                    .spawn();
+                                hub.push_toast(format!(
+                                    "{}: {error}",
+                                    loc("Could not open downloads", "Не удалось открыть папку загрузок")
+                                ));
                             }
                             if pill_btn(
                                 ui,

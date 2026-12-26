@@ -91,6 +91,7 @@ pub struct InstallOptions {
     pub desktop_shortcut: bool,
     pub start_menu_shortcut: bool,
     pub autostart: bool,
+    pub initial_profile: Option<String>,
 }
 
 impl InstallOptions {
@@ -104,6 +105,7 @@ impl InstallOptions {
             desktop_shortcut: true,
             start_menu_shortcut: true,
             autostart: false,
+            initial_profile: None,
         }
     }
 }
@@ -178,6 +180,7 @@ pub fn existing_update_options(path: &Path) -> Result<InstallOptions> {
         desktop_shortcut: false,
         start_menu_shortcut: false,
         autostart,
+        initial_profile: None,
     })
 }
 
@@ -768,6 +771,19 @@ pub fn run_install(
 
     let _ = remove_owned_file(&opts.install_dir.join("rustcloud.exe"));
     let _ = remove_owned_file(&opts.install_dir.join("first_profile.txt"));
+    if let Some(ref prof) = opts.initial_profile {
+        let clean = prof.trim().to_ascii_lowercase();
+        if matches!(clean.as_str(), "classic" | "lite" | "ultra-lite") {
+            let pf = opts.install_dir.join("first_profile.txt");
+            if let Err(err) = std::fs::write(&pf, format!("{clean}\n")) {
+                let msg = format!("Профиль первого запуска не сохранён: {err}");
+                setup_log(&format!("[stage:profile] WARN: {msg}"));
+                warnings.push(msg);
+            } else {
+                setup_log(&format!("[stage:profile] Saved first_profile.txt={clean}"));
+            }
+        }
+    }
     setup_log(&format!(
         "[stage:complete] Installed {} (warnings={})",
         target_exe.display(),
@@ -1443,10 +1459,15 @@ mod tests {
             desktop_shortcut: false,
             start_menu_shortcut: false,
             autostart: false,
+            initial_profile: Some("ultra-lite".to_string()),
         };
         let rep1 = run_install(&opts, &comp1, &sha1, payload_v1.len() as u64, |_, _| {}).unwrap();
         assert_eq!(std::fs::read(&rep1.exe_path).unwrap(), payload_v1);
         assert!(dir.join("portable.flag").exists());
+        assert_eq!(
+            std::fs::read_to_string(dir.join("first_profile.txt")).unwrap().trim(),
+            "ultra-lite"
+        );
         assert!(rep1.warnings.is_empty());
 
         // Reinstall/update with v2 creates backup of v1
@@ -1458,7 +1479,12 @@ mod tests {
         enc2.write_all(payload_v2).unwrap();
         let comp2 = enc2.finish().unwrap();
 
-        let rep2 = run_install(&opts, &comp2, &sha2, payload_v2.len() as u64, |_, _| {}).unwrap();
+        let opts_invalid = InstallOptions {
+            initial_profile: Some("bogus".to_string()),
+            ..opts.clone()
+        };
+        let rep2 = run_install(&opts_invalid, &comp2, &sha2, payload_v2.len() as u64, |_, _| {}).unwrap();
+        assert!(!dir.join("first_profile.txt").exists());
         assert_eq!(std::fs::read(&rep2.exe_path).unwrap(), payload_v2);
         assert_eq!(std::fs::read(dir.join(SETUP_BACKUP_NAME)).unwrap(), payload_v1);
 

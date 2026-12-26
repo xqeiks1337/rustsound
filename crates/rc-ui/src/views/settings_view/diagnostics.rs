@@ -580,6 +580,34 @@ pub fn render_diagnostics_card(
         ));
         ui.add_space(10.0);
 
+        ui.horizontal_wrapped(|ui| {
+            ui.label(loc("Renderer on next start", "Рендерер при следующем запуске"));
+            let label = |backend: &str| match backend {
+                "gl" => "OpenGL",
+                "vulkan" => "Vulkan",
+                _ => loc("Automatic", "Автоматически"),
+            };
+            let mut selected = hub.graphics_backend.as_str();
+            egui::ComboBox::from_id_salt("graphics_backend")
+                .selected_text(label(selected))
+                .show_ui(ui, |ui| {
+                    for backend in ["auto", "gl", "vulkan"] {
+                        ui.selectable_value(&mut selected, backend, label(backend));
+                    }
+                });
+            if selected != hub.graphics_backend {
+                let selected = selected.to_owned();
+                match hub.api.storage().set_json("graphics_backend_v1", &selected) {
+                    Ok(()) => {
+                        hub.graphics_backend = selected;
+                        hub.push_toast(loc("Renderer saved for the next start", "Рендерер сохранён для следующего запуска"));
+                    }
+                    Err(_) => hub.push_toast(loc("Could not save renderer", "Не удалось сохранить рендерер")),
+                }
+            }
+        });
+        ui.add_space(8.0);
+
         // Key metrics strip
         ui.columns(4, |cols| {
             let tiles = [

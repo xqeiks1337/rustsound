@@ -12,6 +12,30 @@ pub enum StatsPeriod {
 }
 
 impl StatsPeriod {
+    /// Read the relevant range using the timestamp index before applying local dates.
+    pub fn read(self, storage: &Storage) -> StatsSummary {
+        let dates = match self {
+            Self::LastSevenDays { since } => Some((since, Local::now().date_naive().succ_opt())),
+            Self::Month { year, month } => NaiveDate::from_ymd_opt(year, month, 1)
+                .map(|date| (date, date.checked_add_months(chrono::Months::new(1)))),
+            Self::Year(year) => NaiveDate::from_ymd_opt(year, 1, 1)
+                .map(|date| (date, date.checked_add_months(chrono::Months::new(12)))),
+            Self::AllTime => None,
+        };
+        let rows = if let Some((start, end)) = dates {
+            // Include adjacent UTC dates so local offsets and midnight clock changes cannot discard rows.
+            let timestamp = |date: NaiveDate| date.and_hms_opt(0, 0, 0)
+                .expect("midnight is a valid UTC time").and_utc().timestamp();
+            storage.list_play_history_between(
+                timestamp(start).saturating_sub(86_400),
+                end.map_or(i64::MAX, |date| timestamp(date).saturating_add(86_400)),
+            )
+        } else {
+            storage.list_play_history()
+        };
+        compute_stats(&rows, self)
+    }
+
     pub fn last_seven_days() -> Self {
         Self::LastSevenDays {
             since: Local::now().date_naive() - chrono::Days::new(6),
@@ -139,34 +163,24 @@ pub fn compute_stats(rows: &[PlayHistoryRow], period: StatsPeriod) -> StatsSumma
     let unique_tracks = track_map.len();
     let unique_artists = artist_map.len();
 
-    let mut top_tracks: Vec<RankedTrack> = track_map
-        .into_values()
-        .map(|mut t| {
-            t.total_minutes = (t.total_minutes / 60_000).max(1);
-            t
-        })
-        .collect();
-    top_tracks.sort_by(|a, b| {
-        b.plays
-            .cmp(&a.plays)
+    let mut top_tracks: Vec<RankedTrack> = track_map.into_values().collect();
+    top_tracks.sort_unstable_by(|a, b| {
+        b.plays.cmp(&a.plays)
             .then(b.total_minutes.cmp(&a.total_minutes))
+            .then(a.track_id.cmp(&b.track_id))
     });
     top_tracks.truncate(5);
+    for track in &mut top_tracks {
+        track.total_minutes /= 60_000;
+    }
 
-    let mut top_artists: Vec<RankedArtist> = artist_map
-        .into_iter()
-        .map(|(artist, (plays, ms))| RankedArtist {
-            artist,
-            plays,
-            total_minutes: (ms / 60_000).max(1),
-        })
-        .collect();
-    top_artists.sort_by(|a, b| {
-        b.plays
-            .cmp(&a.plays)
-            .then(b.total_minutes.cmp(&a.total_minutes))
+    let mut artists: Vec<_> = artist_map.into_iter().collect();
+    artists.sort_unstable_by(|(artist_a, (plays_a, ms_a)), (artist_b, (plays_b, ms_b))| {
+        plays_b.cmp(plays_a).then(ms_b.cmp(ms_a)).then(artist_a.cmp(artist_b))
     });
-    top_artists.truncate(5);
+    let top_artists = artists.into_iter().take(5)
+        .map(|(artist, (plays, ms))| RankedArtist { artist, plays, total_minutes: ms / 60_000 })
+        .collect();
 
     let most_active_weekday = weekday_ms
         .iter()

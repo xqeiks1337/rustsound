@@ -376,8 +376,7 @@ pub(super) fn render_library_page(
                 ui.add_space(96.0);
             }
             LibraryTab::Offline => {
-                let total_bytes: u64 = hub.offline.iter().map(|e| e.file_size_bytes).sum();
-                let total_mb = total_bytes as f64 / (1024.0 * 1024.0);
+                let total_mb = hub.offline_total_bytes as f64 / (1024.0 * 1024.0);
                 ui.horizontal(|ui| {
                     ui.label(txt_bold(
                         format!(
@@ -403,12 +402,24 @@ pub(super) fn render_library_page(
                             6.0,
                         )
                         .clicked()
+                            && let Err(error) =
+                                crate::platform::open_directory(&hub.api.storage().paths().downloads_dir)
                         {
-                            let _ = std::process::Command::new("explorer")
-                                .arg(&hub.api.storage().paths().downloads_dir)
-                                .spawn();
+                            hub.push_toast(format!(
+                                "{}: {error}",
+                                loc("Could not open downloads", "Не удалось открыть папку загрузок")
+                            ));
                         }
                     });
+                });
+                crate::views::queue_modals::render_download_status(ui, hub, audio, snap, vis.text_secondary);
+                ui.horizontal_wrapped(|ui| {
+                    ui.add(egui::TextEdit::singleline(&mut hub.offline_filter)
+                        .hint_text(loc("Find saved tracks", "Поиск по скачанному")));
+                    ui.checkbox(&mut hub.offline_sort_by_size, loc("Largest first", "Сначала большие"));
+                    if ui.button(loc("Check files", "Проверить файлы")).clicked() {
+                        hub.verify_offline_files();
+                    }
                 });
                 ui.add_space(14.0);
                 if hub.offline.is_empty() {
@@ -418,13 +429,15 @@ pub(super) fn render_library_page(
                         vis.text_secondary,
                     ));
                 } else {
-                    let queue = hub.offline_queue_arc();
-                    let sizes: Vec<u64> = hub.offline.iter().map(|e| e.file_size_bytes).collect();
+                    let (queue, sizes) = hub.offline_visible_tracks();
+                    if queue.is_empty() {
+                        ui.label(loc("No saved tracks match the search", "Скачанные треки не найдены"));
+                    }
                     let mut remove_id = None;
                     draw_virtualized_clean_rows_with_sizes(
                         ui,
                         &queue,
-                        Some(&sizes),
+                        Some(sizes.as_slice()),
                         hub,
                         audio,
                         snap,
@@ -567,8 +580,10 @@ pub(super) fn render_search_page(
 
             ui.add_space(18.0);
             if hub.loading_search {
-                ui.spinner();
-                return;
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.label(loc("Searching SoundCloud…", "Ищем в SoundCloud…"));
+                });
             }
 
             let filter_id = ui.make_persistent_id("search_result_filters");
@@ -657,6 +672,14 @@ pub(super) fn render_search_page(
                 ui.add_space(22.0);
             }
 
+            let library = Arc::clone(&hub.library_search_results);
+            let has_library = category <= 1 && !library.is_empty();
+            if has_library {
+                ui.label(txt_bold(loc("On this device", "На этом устройстве"), 17.5, vis.text_primary));
+                ui.add_space(10.0);
+                draw_track_collection(ui, library.as_slice(), hub, audio, snap, images, vis);
+                ui.add_space(18.0);
+            }
             let mut tracks = hub.search_results.tracks.clone();
             if playable_only {
                 tracks.retain(|track| !track.is_snip() && !track.is_geo_blocked());
@@ -674,7 +697,7 @@ pub(super) fn render_search_page(
             let has_artists =
                 (category == 0 || category == 2) && !hub.search_results.artists.is_empty();
             let has_playlists = (category == 0 || category == 3) && !pls.is_empty();
-            if !has_tracks && !has_artists && !has_playlists && !hub.search_results.query.is_empty()
+            if !has_library && !has_tracks && !has_artists && !has_playlists && !hub.search_results.query.is_empty()
             {
                 ui.label(loc(
                     "No matches for these filters",

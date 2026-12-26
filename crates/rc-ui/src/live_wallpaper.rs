@@ -180,6 +180,7 @@ pub struct LiveWallpaperPlayer {
     worker: Option<WorkerHandle>,
     texture: Option<TextureHandle>,
     uploaded_seq: u64,
+    suspended_video_path: Option<String>,
     /// Cache classification for `.webp` paths so we don't re-open static WebP files every UI frame.
     checked_static_path: Option<String>,
     pending_error: Option<String>,
@@ -203,6 +204,7 @@ impl LiveWallpaperPlayer {
         self.worker = None;
         self.texture = None;
         self.uploaded_seq = 0;
+        self.suspended_video_path = None;
         self.checked_static_path = None;
     }
 
@@ -318,7 +320,20 @@ impl LiveWallpaperPlayer {
             .as_ref()
             .is_none_or(|w| w.path != path || w.lite != lite || w.kind != kind);
 
+        if kind == WallpaperKind::Video && paused {
+            // Keep the uploaded frame when the window is unfocused. Dropping the worker
+            // also stops the decoder and releases the FFmpeg process on Linux.
+            if let Some(worker) = self.worker.take() {
+                self.suspended_video_path = (worker.path == path).then(|| path.to_owned());
+            }
+            if self.suspended_video_path.as_deref() != Some(path) {
+                self.texture = None;
+            }
+            return self.texture.as_ref();
+        }
+
         if needs_spawn {
+            self.suspended_video_path = None;
             self.worker = None;
             self.texture = None;
             self.uploaded_seq = 0;

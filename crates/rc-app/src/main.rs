@@ -89,23 +89,9 @@ fn main() {
     let start_minimized = args.iter().any(|a| a == "--minimized");
     let smoke_exit = args.iter().any(|a| a == "--smoke-exit");
     let post_update = args.iter().any(|a| a == "--post-update");
-    let force_gl = args.iter().any(|a| a == "--gl")
-        || std::env::var("RUSTSOUND_BACKEND")
-            .is_ok_and(|v| v.eq_ignore_ascii_case("gl"));
-    let force_vulkan = std::env::var("RUSTSOUND_BACKEND")
-        .is_ok_and(|v| v.eq_ignore_ascii_case("vulkan"));
+    let backend_override = std::env::var("RUSTSOUND_BACKEND").ok();
     let warp_mode = args.iter().any(|arg| arg == "--safe-warp");
     let safe_mode = warp_mode || args.iter().any(|arg| arg == "--safe" || arg == "--safe-mode");
-    let stage = if warp_mode {
-        "WARP"
-    } else if safe_mode {
-        "safe"
-    } else if force_gl {
-        "gl"
-    } else {
-        "normal"
-    };
-    startup_log(stage, "Starting UI");
     let urls: Vec<&String> = args
         .iter()
         .filter(|arg| rc_core::ipc::is_soundcloud_url(arg))
@@ -116,6 +102,25 @@ fn main() {
         Some(guard) => guard,
         None => return,
     };
+    let preopened_storage = rc_core::Storage::open().ok();
+    let saved_backend = preopened_storage.as_ref()
+        .and_then(|storage| storage.get_json::<String>("graphics_backend_v1"));
+    let requested = backend_override.as_deref().or(saved_backend.as_deref());
+    let force_gl = args.iter().any(|arg| arg == "--gl")
+        || requested.is_some_and(|value| value.eq_ignore_ascii_case("gl"));
+    let force_vulkan = requested.is_some_and(|value| value.eq_ignore_ascii_case("vulkan"));
+    let stage = if warp_mode {
+        "software"
+    } else if safe_mode {
+        "safe"
+    } else if force_gl {
+        "gl"
+    } else if force_vulkan {
+        "vulkan"
+    } else {
+        "normal"
+    };
+    startup_log(stage, "Starting UI");
     if !args.iter().any(|arg| arg == "--startup-retry") {
         for url in urls {
             if rc_core::ipc::queue_soundcloud_url(url).is_err() {
@@ -133,7 +138,6 @@ fn main() {
     #[cfg(feature = "egui-ui")]
     let run_result: Result<Result<(), String>, Box<dyn std::any::Any + Send>> = {
         let window_icon = build_window_icon();
-        let preopened_storage = rc_core::Storage::open().ok();
         let saved_win_size: [f32; 2] = preopened_storage
             .as_ref()
             .and_then(|st| st.get_json::<[f32; 2]>("main_window_size_v1"))
@@ -151,8 +155,8 @@ fn main() {
             (sz, sz, pos)
         };
 
-        // Windows: DX12 primary for DWM Acrylic/Mica with safe fallback to Vulkan/GL + WARP.
-        // Linux: Vulkan | GL primary (or RUSTSOUND_BACKEND/--gl/--safe-mode), software GL fallback.
+        // Initialize the selected renderer only, then retry with a different backend in a
+        // new process if the platform cannot start it.
         let mut wgpu_config = egui_wgpu::WgpuConfiguration::default()
             .with_surface_config(egui_wgpu::SurfaceConfig::LOW_LATENCY);
         if let egui_wgpu::WgpuSetup::CreateNew(ref mut setup) = wgpu_config.wgpu_setup {
@@ -172,10 +176,14 @@ fn main() {
                     wgpu::Backends::DX12
                 } else if safe_mode {
                     wgpu::Backends::VULKAN | wgpu::Backends::GL
+                } else if force_gl {
+                    wgpu::Backends::GL
+                } else if force_vulkan {
+                    wgpu::Backends::VULKAN
                 } else {
-                    wgpu::Backends::DX12 | wgpu::Backends::GL
+                    wgpu::Backends::DX12
                 };
-                if !safe_mode || warp_mode {
+                if !safe_mode && !force_gl && !force_vulkan {
                     setup
                         .instance_descriptor
                         .backend_options
@@ -186,12 +194,10 @@ fn main() {
             }
             #[cfg(not(target_os = "windows"))]
             {
-                setup.instance_descriptor.backends = if warp_mode || safe_mode || force_gl {
+                setup.instance_descriptor.backends = if safe_mode || force_gl {
                     wgpu::Backends::GL
-                } else if force_vulkan {
-                    wgpu::Backends::VULKAN
                 } else {
-                    wgpu::Backends::VULKAN | wgpu::Backends::GL
+                    wgpu::Backends::VULKAN
                 };
                 startup_log(
                     stage,
@@ -208,7 +214,7 @@ fn main() {
                 wgpu::DeviceDescriptor {
                     label: Some("rustsound wgpu device"),
                     required_limits: wgpu::Limits {
-                        max_texture_dimension_2d: 8192,
+                        max_texture_dimension_2d: adapter.limits().max_texture_dimension_2d.min(8192),
                         ..base_limits
                     },
                     memory_hints: wgpu::MemoryHints::MemoryUsage,
@@ -308,7 +314,13 @@ fn main() {
                     "Не удалось открыть Rustsound.\n\n{error}\n\nЖурнал: {log_hint}"
                 ));
             } else if !warp_mode {
-                let next_stage = if safe_mode { "--safe-warp" } else { "--safe" };
+                let next_stage = if safe_mode {
+                    "--safe-warp"
+                } else if cfg!(target_os = "linux") && !force_gl {
+                    "--gl"
+                } else {
+                    "--safe"
+                };
                 // Event loop permits one instance per process.
                 drop(_tray_guard);
                 drop(_instance_guard);
@@ -317,7 +329,8 @@ fn main() {
                     cmd.args(args.iter().filter(|arg| {
                         !matches!(
                             arg.as_str(),
-                            "--safe"
+                            "--gl"
+                                | "--safe"
                                 | "--safe-mode"
                                 | "--safe-warp"
                                 | "--startup-retry"

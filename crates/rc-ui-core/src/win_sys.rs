@@ -319,10 +319,10 @@ mod autostart_tests {
     #[test]
     fn formats_xdg_autostart_desktop_with_spaces_and_minimized_flag() {
         let content = format_linux_autostart_desktop(
-            Path::new("/home/user/My Apps/Rustsound-1.2.3.AppImage"),
+            Path::new("/home/user/My Apps/Rustsound-1.3.0.AppImage"),
             true,
         );
-        assert!(content.contains("Exec=\"/home/user/My Apps/Rustsound-1.2.3.AppImage\" --minimized\n"));
+        assert!(content.contains("Exec=\"/home/user/My Apps/Rustsound-1.3.0.AppImage\" --minimized\n"));
         assert!(content.contains("Type=Application\n"));
         assert!(content.contains("X-GNOME-Autostart-enabled=true\n"));
     }

@@ -1,7 +1,7 @@
 # Maintainer: Rustsound Contributors
 # Arch Linux / Manjaro / CachyOS / EndeavourOS / AUR package template
 pkgname=rustsound-bin
-pkgver=1.2.3
+pkgver=1.3.0
 pkgrel=1
 pkgdesc="Native SoundCloud desktop client with DSP, live wallpapers, MPRIS2, and anti-block networking"
 arch=('x86_64' 'aarch64')

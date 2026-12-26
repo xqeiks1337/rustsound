@@ -604,7 +604,14 @@ impl RustsoundApp {
 
                                     let vis = PageVisuals {
                                         is_classic: true,
+                                        is_light,
+                                        dynamic_accent_active: false,
                                         accent: text_primary,
+                                        secondary_accent: if is_light {
+                                            Color32::from_rgb(92, 96, 108)
+                                        } else {
+                                            Color32::from_rgb(176, 182, 196)
+                                        },
                                         wave_accent: text_primary,
                                         card_bg: if is_light {
                                             Color32::from_rgb(246, 246, 248)

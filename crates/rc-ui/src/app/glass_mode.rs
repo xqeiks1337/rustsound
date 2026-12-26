@@ -1180,9 +1180,19 @@ impl RustsoundApp {
                         text_secondary,
                     );
                 } else {
+                    let bg_lum = 0.299 * s.bg_tint[0] as f32
+                        + 0.587 * s.bg_tint[1] as f32
+                        + 0.114 * s.bg_tint[2] as f32;
+                    let fg_lum = 0.299 * text_primary.r() as f32
+                        + 0.587 * text_primary.g() as f32
+                        + 0.114 * text_primary.b() as f32;
+                    let is_light_studio = bg_lum > 150.0 && fg_lum < 140.0;
                     let vis = PageVisuals {
                         is_classic: false,
+                        is_light: is_light_studio,
+                        dynamic_accent_active: s.dynamic_album_accent,
                         accent,
+                        secondary_accent: rgba_to_c32(s.secondary_accent),
                         wave_accent: accent,
                         card_bg,
                         card_stroke,

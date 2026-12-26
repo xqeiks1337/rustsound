@@ -27,8 +27,7 @@ $outDir = Join-Path $root $DistDir
 New-Item -ItemType Directory -Force -Path $outDir | Out-Null
 
 $specs = @(
-    @{ Name = "rustsound.exe"; Features = @("egui-ui", "local-asr"); Role = "Primary egui/wgpu desktop app" },
-    @{ Name = "rustsound-gpui.exe"; Features = @("gpui-ui", "local-asr"); Role = "GPUI 0.3.0 D3D11/DirectComposition desktop app" },
+    @{ Name = "rustsound.exe"; Features = @("egui-ui"); Role = "Primary egui/wgpu desktop app" },
     @{ Name = "Rustsound-Setup.exe"; Features = @("installer"); Role = "Windows standalone installer" }
 )
 

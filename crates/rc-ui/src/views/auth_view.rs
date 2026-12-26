@@ -424,7 +424,7 @@ pub fn render_mandatory_auth_screen(ui: &mut Ui, hub: &mut DataHub) {
                                             .text_color(Color32::WHITE)
                                             .hint_text(
                                                 egui::RichText::new(
-                                                    "Your email address or profile URL",
+                                                    loc("Email, username or profile URL", "Почта, имя пользователя или ссылка на профиль"),
                                                 )
                                                 .color(Color32::from_rgb(138, 138, 144)),
                                             ),

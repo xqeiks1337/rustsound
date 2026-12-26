@@ -6,7 +6,9 @@ use crate::obs_overlay::{
 };
 use crate::rt_priority::AudioThreadBoost;
 use crate::smtc::{MediaKeyEvent, MediaUiEvent, WindowsSmtc};
-use crate::streamer::{TrackAudioBuffer, download_track_offline, start_streaming_track};
+use crate::streamer::{
+    TrackAudioBuffer, download_track_offline, keep_local_offline, start_streaming_track,
+};
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use parking_lot::{Mutex, RwLock};
 use rc_core::{SoundCloudApi, Track};
@@ -63,6 +65,8 @@ pub struct BatchDownloadProgress {
     pub started_at: Option<Instant>,
     pub last_failed: Option<String>,
     pub cancel_requested: bool,
+    pub paused: bool,
+    pub paused_for_game: bool,
 }
 
 impl BatchDownloadProgress {
@@ -91,6 +95,7 @@ impl BatchDownloadProgress {
             self.last_failed = Some(self.current_title.clone());
         }
         self.started_at = None;
+        self.current_title.clear();
     }
 
     fn request_cancel(&mut self) {
@@ -105,6 +110,8 @@ impl BatchDownloadProgress {
         self.started_at = None;
         self.current_title.clear();
         self.cancel_requested = false;
+        self.paused = false;
+        self.paused_for_game = false;
         cancelled
     }
 }
@@ -134,6 +141,7 @@ pub enum PlaybackStage {
     #[default]
     Idle,
     WaitingNetwork,
+    Reconnecting,
     DecodingAudio,
     WaitingAudioDevice,
     Playing,
@@ -145,7 +153,8 @@ impl PlaybackStage {
     pub fn label_ru(self) -> &'static str {
         match self {
             Self::Idle => "Ожидание",
-            Self::WaitingNetwork => "Ожидание сети / потока SoundCloud",
+            Self::WaitingNetwork => "Ожидание потока SoundCloud",
+            Self::Reconnecting => "Восстанавливаем соединение",
             Self::DecodingAudio => "Декодирование аудио",
             Self::WaitingAudioDevice => {
                 if cfg!(target_os = "windows") {
@@ -200,15 +209,35 @@ struct PersistedSession {
     muted: bool,
     shuffle: bool,
     repeat: RepeatMode,
-    queue: Vec<Track>,
+    #[serde(serialize_with = "serialize_session_queue", deserialize_with = "deserialize_session_queue")]
+    queue: Arc<Vec<Track>>,
     queue_index: usize,
     position_secs: f64,
+    #[serde(default)]
+    shuffle_played: Vec<usize>,
+    #[serde(default)]
+    shuffle_history: Vec<usize>,
+    #[serde(default)]
+    priority_next: Vec<usize>,
+}
+
+fn serialize_session_queue<S: serde::Serializer>(
+    tracks: &Arc<Vec<Track>>,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    tracks.as_slice().serialize(serializer)
+}
+
+fn deserialize_session_queue<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Arc<Vec<Track>>, D::Error> {
+    Vec::deserialize(deserializer).map(Arc::new)
 }
 
 #[allow(clippy::large_enum_variant)]
 enum PlaybackWrite {
     Session(PersistedSession),
-    Play(Track, u64),
+    Play(Track, u64, i64),
     Flush(mpsc::Sender<()>),
 }
 
@@ -377,7 +406,11 @@ pub struct AudioEngine {
     prebuffer: Mutex<Option<Prebuffer>>,
     prebuffer_in_flight: Mutex<Option<(u64, Arc<AtomicBool>)>>,
     prebuffer_failed: Mutex<Option<u64>>,
+    shuffle_seed: AtomicU64,
     download_prog: Mutex<BatchDownloadProgress>,
+    download_gate: Arc<tokio::sync::Semaphore>,
+    download_changed: tokio::sync::Notify,
+    download_failures: Mutex<Vec<Track>>,
     discord: DiscordRpc,
     obs_overlay: Mutex<ObsOverlayServer>,
     smtc: Mutex<WindowsSmtc>,
@@ -424,8 +457,9 @@ struct EngineMeta {
     sleep_deadline: Option<Instant>,
     pending_restore_pos_secs: Option<f64>,
     tried_stream_recovery: bool,
+    network_retry_attempts: u8,
     last_session_save: Instant,
-    tracked_track: Option<Track>,
+    tracked_track: Option<(Track, i64)>,
     volume_changed_at: Option<Instant>,
     tracked_listened_ms: f64,
     tracked_recorded: bool,
@@ -468,20 +502,21 @@ impl AudioEngine {
             .flatten();
         let persisted: Option<PersistedSession> = api.storage().get_json("playback_session_v1");
 
-        let (init_vol, init_muted, init_shuf, init_rep, init_queue, init_idx, init_pos) =
+        let (init_vol, init_muted, init_rep, init_queue, init_pos) =
             if let Some(p) = persisted {
                 let idx = if p.queue.is_empty() {
                     0
                 } else {
                     p.queue_index.min(p.queue.len() - 1)
                 };
+                let tracks = Arc::unwrap_or_clone(p.queue);
+                let mut queue = crate::queue::QueueState::new(tracks, idx, p.shuffle);
+                queue.restore_shuffle_state(p.shuffle_played, p.shuffle_history, p.priority_next);
                 (
                     p.volume.clamp(0.0, 1.0),
                     p.muted,
-                    p.shuffle,
                     p.repeat,
-                    p.queue,
-                    idx,
+                    queue,
                     if p.position_secs > 2.0 {
                         Some(p.position_secs)
                     } else {
@@ -489,7 +524,7 @@ impl AudioEngine {
                     },
                 )
             } else {
-                (0.80, false, false, RepeatMode::Off, Vec::new(), 0, None)
+                (0.80, false, RepeatMode::Off, crate::queue::QueueState::default(), None)
             };
 
         let atomics = Arc::new(AtomicAudioParams::new(init_vol, init_muted));
@@ -534,8 +569,8 @@ impl AudioEngine {
                     PlaybackWrite::Session(session) => {
                         storage.set_json("playback_session_v1", &session)
                     }
-                    PlaybackWrite::Play(track, listened_ms) => {
-                        storage.record_play(&track, listened_ms)
+                    PlaybackWrite::Play(track, listened_ms, started_at) => {
+                        storage.record_play_at(&track, listened_ms, started_at)
                     }
                     PlaybackWrite::Flush(done) => {
                         let _ = done.send(());
@@ -556,7 +591,7 @@ impl AudioEngine {
             shared,
             meta: RwLock::new(EngineMeta {
                 state: init_state,
-                queue_state: crate::queue::QueueState::new(init_queue, init_idx, init_shuf),
+                queue_state: init_queue,
                 repeat: init_rep,
                 auto_radio,
                 radio_loading: false,
@@ -578,6 +613,7 @@ impl AudioEngine {
                 sleep_deadline: None,
                 pending_restore_pos_secs: init_pos,
                 tried_stream_recovery: false,
+                network_retry_attempts: 0,
                 last_session_save: Instant::now(),
                 tracked_track: None,
                 volume_changed_at: None,
@@ -589,7 +625,15 @@ impl AudioEngine {
             prebuffer: Mutex::new(None),
             prebuffer_in_flight: Mutex::new(None),
             prebuffer_failed: Mutex::new(None),
+            shuffle_seed: AtomicU64::new(
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map_or(1, |time| time.as_nanos() as u64),
+            ),
             download_prog: Mutex::new(BatchDownloadProgress::default()),
+            download_gate: Arc::new(tokio::sync::Semaphore::new(1)),
+            download_changed: tokio::sync::Notify::new(),
+            download_failures: Mutex::new(Vec::new()),
             discord: DiscordRpc::new(discord_enabled),
             obs_overlay: Mutex::new(obs_server),
             smtc: Mutex::new(WindowsSmtc::empty()),
@@ -658,9 +702,12 @@ impl AudioEngine {
     }
 
     pub fn set_game_mode(&self, enabled: bool) {
-        self.atomics.game_mode.store(enabled, Ordering::Relaxed);
-        if enabled {
-            self.atomics.clear_spectrum();
+        let previous = self.atomics.game_mode.swap(enabled, Ordering::Relaxed);
+        if previous != enabled {
+            if enabled {
+                self.atomics.clear_spectrum();
+            }
+            self.download_changed.notify_one();
         }
     }
 
@@ -912,23 +959,18 @@ impl AudioEngine {
         } else {
             m.pending_restore_pos_secs.unwrap_or(0.0)
         };
-        let q_idx = m.queue_state.current_index();
-        let window_start = q_idx.saturating_sub(32);
+        let (shuffle_played, shuffle_history, priority_next) = m.queue_state.saved_shuffle_state();
         let session = PersistedSession {
             volume: self.atomics.volume(),
             muted: self.atomics.muted.load(Ordering::Relaxed),
             shuffle: m.queue_state.shuffle,
             repeat: m.repeat,
-            queue: m
-                .queue_state
-                .tracks_slice()
-                .iter()
-                .skip(window_start)
-                .take(100)
-                .cloned()
-                .collect(),
-            queue_index: q_idx.saturating_sub(window_start),
+            queue: m.queue_state.tracks_arc(),
+            queue_index: m.queue_state.current_index(),
             position_secs: pos_secs,
+            shuffle_played,
+            shuffle_history,
+            priority_next,
         };
         let _ = self.storage_writes.send(PlaybackWrite::Session(session));
     }
@@ -944,13 +986,13 @@ impl AudioEngine {
 
     fn finish_listening(&self) {
         let mut m = self.meta.write();
-        if let Some(track) = m.tracked_track.take() {
+        if let Some((track, started_at)) = m.tracked_track.take() {
             let pending = self.atomics.rendered_micros.swap(0, Ordering::AcqRel) / 1000;
             let listened_ms = m.tracked_listened_ms as u64 + pending;
             if listened_ms >= 1_000 {
                 let _ = self
                     .storage_writes
-                    .send(PlaybackWrite::Play(track, listened_ms));
+                    .send(PlaybackWrite::Play(track, listened_ms, started_at));
             }
         }
         m.tracked_listened_ms = 0.0;
@@ -1194,15 +1236,21 @@ impl AudioEngine {
             let mut m = self.meta.write();
             let rendered_ms =
                 self.atomics.rendered_micros.swap(0, Ordering::AcqRel) as f64 / 1000.0;
-            if rendered_ms > 50.0 && m.consecutive_failures > 0 {
-                m.consecutive_failures = 0;
-                m.failed_streak_entries.clear();
+            if rendered_ms > 50.0 {
+                m.network_retry_attempts = 0;
+                if m.consecutive_failures > 0 {
+                    m.consecutive_failures = 0;
+                    m.failed_streak_entries.clear();
+                }
             }
             let cur_track = m.queue_state.current_track().cloned();
             if let Some(tr) = cur_track {
                 if m.tracked_track.is_none() && is_actively_playing && m.state == PlayState::Playing
                 {
-                    m.tracked_track = Some(tr.clone());
+                    let started_at = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map_or(0, |time| time.as_secs() as i64);
+                    m.tracked_track = Some((tr.clone(), started_at));
                 }
                 m.tracked_listened_ms += rendered_ms;
                 if !m.tracked_recorded && m.tracked_listened_ms >= 30_000.0 {
@@ -1364,6 +1412,24 @@ impl AudioEngine {
                 } else {
                     crate::queue::classify_playback_error(&error)
                 };
+                if failure_kind == crate::queue::RecoveryFailureKind::NetworkDown
+                    && meta.state == PlayState::Playing
+                    && meta.network_retry_attempts < 3
+                    && let Some(generation) = current_load.as_ref().cloned()
+                    && let Some(track) = meta.queue_state.current_track().filter(|track| !track.is_local()).cloned()
+                {
+                    let position = (playhead / buffer.sample_rate as f64).max(0.0);
+                    meta.network_retry_attempts += 1;
+                    let attempt = meta.network_retry_attempts;
+                    meta.state = PlayState::Loading;
+                    meta.pending_restore_pos_secs = Some(position);
+                    self.atomics.is_playing.store(false, Ordering::Release);
+                    drop(meta);
+                    drop(current_load);
+                    self.schedule_network_retry(track, Some(position), generation, attempt);
+                    self.wake_ui();
+                    return;
+                }
                 if let Some(eid) = meta.queue_state.current_entry_id() {
                     meta.failed_streak_entries.insert(eid);
                 }
@@ -1590,6 +1656,12 @@ impl AudioEngine {
             } else {
                 m.queue_state
                     .peek_next_index(m.personal_wave, m.repeat == RepeatMode::All)
+                    .or_else(|| {
+                        (m.queue_state.shuffle && !m.personal_wave
+                            && m.queue_state.can_advance(false, m.repeat == RepeatMode::All))
+                            .then(|| m.queue_state.shuffle_next_index(self.shuffle_seed.load(Ordering::Relaxed) as usize))
+                            .flatten()
+                    })
                     .and_then(|idx| m.queue_state.get(idx).cloned())
             }
         };
@@ -1598,12 +1670,15 @@ impl AudioEngine {
             self.shared.lock().mix_next = None;
             return;
         };
-        if self
-            .prebuffer
-            .lock()
-            .as_ref()
-            .is_some_and(|(id, _, _)| *id == next.id)
-        {
+        let cached = self.prebuffer.lock().as_ref()
+            .filter(|(id, _, _)| *id == next.id)
+            .map(|(_, buffer, _)| Arc::clone(buffer));
+        if let Some(buffer) = cached {
+            self.cancel_pending_prebuffer();
+            let mut shared = self.shared.lock();
+            if shared.mix_next.as_ref().is_none_or(|(id, _)| *id != next.id) {
+                shared.mix_next = Some((next.id, buffer));
+            }
             return;
         }
         if *self.prebuffer_failed.lock() == Some(next.id) {
@@ -1820,11 +1895,11 @@ impl AudioEngine {
         if m.radio_generation != expected_generation {
             return false;
         }
-        let existing: std::collections::HashSet<u64> =
+        let mut existing: std::collections::HashSet<u64> =
             m.queue_state.tracks_slice().iter().map(|t| t.id).collect();
         let fresh: Vec<Track> = tracks
             .into_iter()
-            .filter(|t| !existing.contains(&t.id))
+            .filter(|t| existing.insert(t.id))
             .collect();
         if fresh.is_empty() {
             return false;
@@ -1884,6 +1959,24 @@ impl AudioEngine {
         self.persist_session_now();
     }
 
+    fn schedule_network_retry(
+        self: &Arc<Self>,
+        track: Track,
+        position: Option<f64>,
+        generation: Arc<AtomicBool>,
+        attempt: u8,
+    ) {
+        self.smtc.lock().set_status(false);
+        self.atomics.buffering.store(true, Ordering::Release);
+        let engine = Arc::downgrade(self);
+        self.rt.spawn(async move {
+            tokio::time::sleep(Duration::from_secs(1 << attempt)).await;
+            if let Some(engine) = engine.upgrade() {
+                engine.start_loading_track_with_preference(track, position, Some(generation));
+            }
+        });
+    }
+
     fn start_loading_track(self: &Arc<Self>, track: Track, initial_seek_secs: Option<f64>) {
         self.start_loading_track_with_preference(track, initial_seek_secs, None);
     }
@@ -1900,12 +1993,22 @@ impl AudioEngine {
             return;
         }
         let recovering = recover_generation.is_some();
+        if recovering && self.meta.read().state == PlayState::Paused {
+            if let Some(cancel) = current.take() {
+                cancel.store(true, Ordering::Release);
+            }
+            self.atomics.buffering.store(false, Ordering::Release);
+            return;
+        }
         // Automatically clear A-B loop when switching to a different track (even while the previous
         // track is still buffering); preserve on same-track recovery/restore.
         let prev_started = {
             let mut m = self.meta.write();
             let prev = m.last_started_track_id.replace(track.id);
             m.tried_stream_recovery = recovering;
+            if !recovering {
+                m.network_retry_attempts = 0;
+            }
             prev
         };
         let prev_buf_track = self.shared.lock().buffer_track_id;
@@ -2101,6 +2204,23 @@ impl AudioEngine {
                         } else {
                             crate::queue::classify_playback_error(&diagnostic)
                         };
+                        if failure_kind == crate::queue::RecoveryFailureKind::NetworkDown
+                            && m.state != PlayState::Paused
+                            && !track_for_meta.is_local()
+                            && m.network_retry_attempts < 3
+                        {
+                            m.network_retry_attempts += 1;
+                            let attempt = m.network_retry_attempts;
+                            m.state = PlayState::Loading;
+                            m.pending_restore_pos_secs = initial_seek_secs;
+                            drop(m);
+                            drop(current);
+                            engine.schedule_network_retry(
+                                track_for_meta.clone(), initial_seek_secs, Arc::clone(&cancel), attempt,
+                            );
+                            engine.wake_ui();
+                            return;
+                        }
                         if let Some(eid) = m.queue_state.current_entry_id() {
                             m.failed_streak_entries.insert(eid);
                         }
@@ -2136,6 +2256,7 @@ impl AudioEngine {
                             | crate::queue::RecoveryAction::StopWithDiagnostics { reason } => {
                                 current.take();
                                 m.state = PlayState::Error;
+                                m.pending_restore_pos_secs = initial_seek_secs;
                                 m.error = Some(format!("{reason} ({err_str})"));
                                 engine.atomics.buffering.store(false, Ordering::Release);
                                 (None, false)
@@ -2243,13 +2364,19 @@ impl AudioEngine {
     }
 
     pub fn next_track(self: &Arc<Self>) {
-        self.advance_next(None);
+        let can_next = {
+            let m = self.meta.read();
+            m.personal_wave || m.queue_state.can_advance(false, m.repeat == RepeatMode::All)
+        };
+        if can_next {
+            self.advance_next(None);
+        }
     }
 
     fn advance_next(self: &Arc<Self>, mixed: Option<(u64, f64)>) {
         let wave_tail = {
             let m = self.meta.read();
-            if m.personal_wave && m.queue_state.current_index() + 1 >= m.queue_state.len() {
+            if m.personal_wave && !m.queue_state.can_advance(true, false) {
                 m.queue_state.current_track().map(|track| track.id)
             } else {
                 None
@@ -2264,14 +2391,16 @@ impl AudioEngine {
             if m.queue_state.is_empty() {
                 return;
             }
-            let seed = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.subsec_nanos() as usize)
-                .unwrap_or(1);
+            let seed = self.shuffle_seed.load(Ordering::Relaxed);
             let personal_wave = m.personal_wave;
-            let Some(track) = m.queue_state.advance_next(personal_wave, seed) else {
+            let Some(track) = m.queue_state.advance_next(personal_wave, seed as usize) else {
                 return;
             };
+            let mut next_seed = seed | 1;
+            next_seed ^= next_seed << 13;
+            next_seed ^= next_seed >> 7;
+            next_seed ^= next_seed << 17;
+            self.shuffle_seed.store(next_seed, Ordering::Relaxed);
             m.state = PlayState::Loading;
             m.pending_restore_pos_secs = None;
             track
@@ -2389,8 +2518,12 @@ impl AudioEngine {
         on_done: impl FnOnce(anyhow::Result<PathBuf>) + Send + 'static,
     ) {
         let api = self.api.clone();
+        let gate = Arc::clone(&self.download_gate);
         self.rt.spawn(async move {
-            let res = download_track_offline(api, track, export_path).await;
+            let res = match gate.acquire().await {
+                Ok(_permit) => download_track_offline(api, track, export_path).await,
+                Err(error) => Err(error.into()),
+            };
             on_done(res);
         });
     }
@@ -2406,15 +2539,10 @@ impl AudioEngine {
             return false;
         }
         let mut seen = std::collections::HashSet::new();
-        let cloud_tracks: Vec<Track> = tracks
-            .into_iter()
-            .filter(|t| {
-                !t.is_local()
-                    && seen.insert(t.id)
-                    && self.api.storage().get_offline_track_path(t.id).is_none()
-            })
+        let pending: Vec<Track> = tracks.into_iter()
+            .filter(|track| seen.insert(track.id) && self.api.storage().get_offline_track_path(track.id).is_none())
             .collect();
-        let total = cloud_tracks.len();
+        let total = pending.len();
         if total == 0 {
             return false;
         }
@@ -2425,27 +2553,62 @@ impl AudioEngine {
                 return false;
             }
             *p = BatchDownloadProgress::start(total);
+            self.download_failures.lock().clear();
         }
         let eng = self.clone();
         let api = self.api.clone();
         self.rt.spawn(async move {
             let mut ok = 0usize;
             let mut fail = 0usize;
-            for tr in cloud_tracks {
+            for tr in pending {
                 let title = format!("{} — {}", tr.user.display_name(), tr.title);
-                if !eng.download_prog.lock().begin_track(title) {
+                let permit = loop {
+                    let wait = eng.download_changed.notified();
+                    let paused = {
+                        let mut progress = eng.download_prog.lock();
+                        let game = eng.atomics.game_mode.load(Ordering::Relaxed);
+                        progress.paused_for_game = game;
+                        if progress.cancel_requested {
+                            break None;
+                        }
+                        progress.paused || game
+                    };
+                    if paused {
+                        eng.wake_ui();
+                        wait.await;
+                        continue;
+                    }
+                    let Ok(permit) = eng.download_gate.acquire().await else {
+                        break None;
+                    };
+                    let mut progress = eng.download_prog.lock();
+                    if !progress.paused && !eng.atomics.game_mode.load(Ordering::Relaxed) {
+                        break progress.begin_track(title.clone()).then_some(permit);
+                    }
+                };
+                let Some(_permit) = permit else {
                     break;
-                }
-                // No progress lock is held across the network await.
-                let success = download_track_offline(api.clone(), tr, None).await.is_ok();
+                };
+                eng.wake_ui();
+                let success = if tr.is_local() {
+                    let storage = api.storage();
+                    let track = tr.clone();
+                    tokio::task::spawn_blocking(move || keep_local_offline(&storage, track))
+                        .await
+                        .is_ok_and(|result| result.is_ok())
+                } else {
+                    download_track_offline(api.clone(), tr.clone(), None).await.is_ok()
+                };
                 if success {
                     ok += 1;
                 } else {
                     fail += 1;
+                    eng.download_failures.lock().push(tr);
                 }
                 eng.download_prog.lock().record_result(success);
             }
             let cancelled = eng.download_prog.lock().finish();
+            eng.wake_ui();
             on_finish(ok, fail, cancelled);
         });
         true
@@ -2453,6 +2616,26 @@ impl AudioEngine {
 
     pub fn cancel_batch_download(&self) {
         self.download_prog.lock().request_cancel();
+        self.download_changed.notify_one();
+    }
+
+    pub fn pause_batch_download(&self, paused: bool) {
+        let mut progress = self.download_prog.lock();
+        if progress.active && !progress.cancel_requested {
+            progress.paused = paused;
+            self.download_changed.notify_one();
+        }
+    }
+
+    pub fn retry_batch_download(
+        self: &Arc<Self>,
+        on_finish: impl FnOnce(usize, usize, bool) + Send + 'static,
+    ) -> bool {
+        if self.download_prog.lock().active {
+            return false;
+        }
+        let failed = self.download_failures.lock().clone();
+        self.download_batch_offline(failed, on_finish)
     }
 
     pub fn snapshot(&self) -> PlaybackSnapshot {
@@ -2509,6 +2692,7 @@ impl AudioEngine {
             PlayState::Stopped | PlayState::Finished => PlaybackStage::Idle,
             PlayState::Paused => PlaybackStage::Paused,
             PlayState::Error => PlaybackStage::Error,
+            PlayState::Loading if m.network_retry_attempts > 0 => PlaybackStage::Reconnecting,
             PlayState::Loading | PlayState::Buffering | PlayState::Seeking => {
                 if matches!(
                     dev_st.health,
@@ -2895,7 +3079,7 @@ fn spawn_cpal_output_thread(
                         st.retired_pages = Some(snap);
                     }
 
-                    if rendered_frames == 0 && !finished_now && !fully_loaded {
+                    if rendered_frames < (data.len() / out_channels) as u64 && !finished_now {
                         buf_arc.underruns.fetch_add(1, Ordering::Relaxed);
                     }
 
