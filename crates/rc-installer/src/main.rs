@@ -1349,15 +1349,15 @@ impl InstallerApp {
                     ui.add_space(10.0);
                     hairline_divider(ui, CARD_W - 32.0);
                     ui.add_space(8.0);
-                    ui.label(txt_semi("Что нового в 1.4.0", 11.5, TEXT_MAIN));
+                    ui.label(txt_semi("Что нового в 1.4.1", 11.5, TEXT_MAIN));
                     ui.add_space(3.0);
                     ui.label(txt_reg(
-                        "• Каскадный откат GPU, очищенные логи и обход zapret 2.0 (user-space + winws2)",
+                        "• Исправлена паника f32::clamp на старте (ложная ошибка инициализации GPU)",
                         11.0,
                         TEXT_SEC,
                     ));
                     ui.label(txt_reg(
-                        "• Скачивание плейлистов целиком, поиск/импорт из VK и фикс входа через Google",
+                        "• Включает всё из 1.4.0: zapret 2.0, скачивание плейлистов, VK и вход Google",
                         11.0,
                         TEXT_SEC,
                     ));

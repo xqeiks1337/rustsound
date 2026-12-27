@@ -113,6 +113,14 @@ pub struct WhatsNewEntry {
 pub const WHATS_NEW_ITEMS: &[WhatsNewEntry] = &[
     WhatsNewEntry {
         icon: Icon::Shield,
+        version_tag: Some("1.4.1"),
+        title_en: "Hotfix: Startup Crash Previously Reported as GPU Error",
+        title_ru: "Хотфикс: падение на старте (которое выглядело как ошибка GPU)",
+        desc_en: "Fixed the f32::clamp(200.0, 164.8) panic in Classic mode on narrow/expanding splash windows that caused all GPU backends to fail with a false 'GPU initialization failed' dialog. Hardened dynamic layout clamps in the sleep timer popup and floating panel resize, delayed fallback backend persistence until 5 rendered frames succeed, and stopped UI panics from triggering false GPU fallback loops.",
+        desc_ru: "Исправлена паника f32::clamp(200.0, 164.8) в режиме Classic на узком/раскрывающемся окне при старте, из-за которой падали все 5 графических режимов с ложной ошибкой «Сбой инициализации графики (GPU)». Усилены проверки границ в окне таймера сна и плавающих панелях; резервный GPU-бэкенд теперь сохраняется только после 5 успешно отрисованных кадров, а паники интерфейса больше не запускают ложный цикл смены GPU.",
+    },
+    WhatsNewEntry {
+        icon: Icon::Shield,
         version_tag: Some("1.4.0"),
         title_en: "GPU Recovery, Hybrid zapret 2.0 Bypass, Offline Playlists & VK Import",
         title_ru: "Исправление GPU, обход zapret 2.0, скачивание плейлистов и VK",

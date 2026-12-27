@@ -705,7 +705,9 @@ pub fn render_sleep_timer_popup(
     let anchor = anchor.unwrap_or_else(|| {
         egui::Rect::from_min_size(screen.right_bottom() - Vec2::new(22.0, 64.0), Vec2::ZERO)
     });
-    let right = (anchor.right() + 8.0).clamp(screen.left() + 270.0, screen.right() - 8.0);
+    let min_right = screen.left() + 270.0;
+    let max_right = (screen.right() - 8.0).max(min_right);
+    let right = (anchor.right() + 8.0).clamp(min_right, max_right);
     let below = anchor.center().y < screen.center().y;
     let (align, offset_y) = if below {
         (egui::Align2::RIGHT_TOP, anchor.bottom() - screen.top() + 9.0)

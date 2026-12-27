@@ -363,6 +363,10 @@ fn main() {
                 show_startup_error_with_copy(&format!(
                     "Не удалось открыть Rustsound.\n\n{error}\n\nЖурнал: {log_hint}"
                 ), &reason);
+            } else if panic_summary.as_deref().is_some_and(|p| !is_likely_gpu_panic(p)) {
+                show_startup_error_with_copy(&format!(
+                    "Внутренний сбой при запуске Rustsound.\n\n{reason}\n\nЖурнал: {log_hint}"
+                ), &reason);
             } else if let Some(next_stage) = next_gpu_fallback_flag(stage, cfg!(target_os = "windows")) {
                 startup_log(stage, &format!("Retrying with {next_stage}"));
                 // Event loop permits one instance per process.
@@ -514,6 +518,24 @@ fn startup_log(stage: &str, message: &str) {
     if let Ok(mut log) = std::fs::OpenOptions::new().append(true).create(true).open(path) {
         let _ = writeln!(log, "[{stage}] {message}");
     }
+}
+
+fn is_likely_gpu_panic(summary: &str) -> bool {
+    let lower = summary.to_ascii_lowercase();
+    lower.contains("wgpu")
+        || lower.contains("dx12")
+        || lower.contains("d3d12")
+        || lower.contains("vulkan")
+        || lower.contains("opengl")
+        || lower.contains("glow")
+        || lower.contains("glutin")
+        || lower.contains("swapchain")
+        || lower.contains("surface")
+        || lower.contains("adapter")
+        || lower.contains("shader")
+        || lower.contains("naga")
+        || lower.contains("device lost")
+        || lower.contains("out of memory")
 }
 
 fn next_gpu_fallback_flag(stage: &str, is_windows: bool) -> Option<&'static str> {
@@ -1034,6 +1056,19 @@ mod startup_tests {
         assert_eq!(next_gpu_fallback_flag("vulkan", true), Some("--gl"));
         assert_eq!(next_gpu_fallback_flag("gl", true), Some("--safe-warp"));
         assert_eq!(next_gpu_fallback_flag("software", true), None);
+    }
+
+    #[test]
+    fn distinguishes_ui_panics_from_gpu_panics() {
+        assert!(!super::is_likely_gpu_panic(
+            "library/core/src/num/f32.rs:1665:9: min > max, or either was NaN"
+        ));
+        assert!(super::is_likely_gpu_panic(
+            "wgpu_hal::dx12::instance: swapchain creation failed"
+        ));
+        assert!(super::is_likely_gpu_panic(
+            "failed to find suitable GPU adapter"
+        ));
     }
 
     #[test]

@@ -471,6 +471,9 @@ struct StartingApp {
     failed: bool,
     warmup: bool,
     shown: Option<std::time::Instant>,
+    pending_recovered_backend: Option<String>,
+    recovery_storage: Option<Arc<Storage>>,
+    rendered_frames_after_ready: u8,
 }
 
 impl eframe::App for StartingApp {
@@ -515,7 +518,20 @@ impl eframe::App for StartingApp {
         if !std::mem::take(&mut self.warmup)
             && let Some(app) = &mut self.ready
         {
-            return app.ui(ui, frame);
+            app.ui(ui, frame);
+            if self.pending_recovered_backend.is_some() {
+                self.rendered_frames_after_ready =
+                    self.rendered_frames_after_ready.saturating_add(1);
+                if self.rendered_frames_after_ready >= 5
+                    && let (Some(backend), Some(storage)) = (
+                        self.pending_recovered_backend.take(),
+                        self.recovery_storage.take(),
+                    )
+                {
+                    let _ = storage.set_json("graphics_backend_v1", &backend);
+                }
+            }
+            return;
         }
         let ctx = ui.ctx().clone();
         let elapsed = self
@@ -659,6 +675,7 @@ impl RustsoundApp {
         let ctx = cc.egui_ctx.clone();
         let (tx, rx) = std::sync::mpsc::channel();
         let storage_for_recovery = preopened_storage.clone();
+        let pending_recovered_backend = recovered_backend;
         std::thread::Builder::new()
             .name("rustsound-startup".into())
             .spawn(move || {
@@ -670,11 +687,6 @@ impl RustsoundApp {
                     safe_mode,
                     preopened_storage,
                 );
-                if result.is_ok()
-                    && let (Some(backend), Some(storage)) = (recovered_backend, storage_for_recovery)
-                {
-                    let _ = storage.set_json("graphics_backend_v1", &backend);
-                }
                 let _ = tx.send(result);
                 ctx.request_repaint();
             })?;
@@ -689,6 +701,9 @@ impl RustsoundApp {
             failed: false,
             warmup: false,
             shown: None,
+            pending_recovered_backend,
+            recovery_storage: storage_for_recovery,
+            rendered_frames_after_ready: 0,
         }))
     }
 

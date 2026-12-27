@@ -1,5 +1,16 @@
 use super::*;
 
+fn clamp_classic_queue_width(raw: f32, inner_w: f32) -> f32 {
+    let max_w = if inner_w.is_finite() {
+        (inner_w * 0.4).clamp(0.0, 460.0)
+    } else {
+        460.0
+    };
+    let min_w = 200.0_f32.min(max_w);
+    let safe_raw = if raw.is_finite() { raw } else { min_w };
+    safe_raw.clamp(min_w, max_w)
+}
+
 impl RustsoundApp {
     /// =========================================================================
     /// РЕЖИМ 1 (ПО УМОЛЧАНИЮ): SOUNDCLOUD CLASSIC — 1-в-1 к живому `soundcloud.com`!
@@ -509,9 +520,8 @@ impl RustsoundApp {
                         } else {
                             let show_sidebar = inner_w > 860.0 && !snap.queue.is_empty();
                             let width_id = Id::unique("classic_queue_width");
-                            let queue_width = ui
-                                .ctx()
-                                .data_mut(|d| {
+                            let queue_width = clamp_classic_queue_width(
+                                ui.ctx().data_mut(|d| {
                                     *d.get_temp_mut_or_insert_with(width_id, || {
                                         self.hub
                                             .api
@@ -519,12 +529,13 @@ impl RustsoundApp {
                                             .get_json::<f32>("classic_queue_width")
                                             .unwrap_or(inner_w * 0.23)
                                     })
-                                })
-                                .clamp(200.0, (inner_w * 0.4).min(460.0));
+                                }),
+                                inner_w,
+                            );
                             let main_w = if show_sidebar {
-                                inner_w - queue_width - 20.0
+                                (inner_w - queue_width - 20.0).max(0.0)
                             } else {
-                                inner_w
+                                inner_w.max(0.0)
                             };
 
                             ui.allocate_ui_with_layout(
@@ -665,8 +676,10 @@ impl RustsoundApp {
                                     },
                                 );
                                 if drag.dragged() || drag.drag_stopped() {
-                                    let w = (queue_width - drag.drag_delta().x)
-                                        .clamp(200.0, (inner_w * 0.4).min(460.0));
+                                    let w = clamp_classic_queue_width(
+                                        queue_width - drag.drag_delta().x,
+                                        inner_w,
+                                    );
                                     ui.ctx().data_mut(|d| d.insert_temp(width_id, w));
                                     if drag.drag_stopped() {
                                         let _ = self
@@ -694,5 +707,21 @@ impl RustsoundApp {
                     },
                 );
             });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::clamp_classic_queue_width;
+
+    #[test]
+    fn classic_queue_width_never_panics_on_narrow_or_nan_widths() {
+        assert_eq!(clamp_classic_queue_width(300.0, 412.0), 164.8);
+        assert_eq!(clamp_classic_queue_width(300.0, 0.0), 0.0);
+        assert_eq!(clamp_classic_queue_width(-50.0, 412.0), 164.8);
+        assert_eq!(clamp_classic_queue_width(f32::NAN, 412.0), 164.8);
+        assert_eq!(clamp_classic_queue_width(300.0, f32::NAN), 300.0);
+        assert_eq!(clamp_classic_queue_width(100.0, 1200.0), 200.0);
+        assert_eq!(clamp_classic_queue_width(900.0, 1600.0), 460.0);
     }
 }

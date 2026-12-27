@@ -465,7 +465,8 @@ impl GlassLayoutState {
                 PanelKind::Queue => (210.0, 440.0),
                 _ => (min_sz.x, 400.0),
             };
-            cfg.size[0] = next_w.clamp(lo, hi.min(max_w));
+            let max_clamped = hi.min(max_w).max(lo);
+            cfg.size[0] = next_w.clamp(lo, max_clamped);
             return;
         }
 
@@ -503,16 +504,20 @@ impl GlassLayoutState {
         let mut min_p = old_rect.min;
         let mut max_p = old_rect.max;
         if edge.has_left() {
-            min_p.x = (min_p.x + delta.x).clamp(bounds.left(), max_p.x - min_sz.x);
+            let hi = (max_p.x - min_sz.x).max(bounds.left());
+            min_p.x = (min_p.x + delta.x).clamp(bounds.left(), hi);
         }
         if edge.has_right() {
-            max_p.x = (max_p.x + delta.x).clamp(min_p.x + min_sz.x, bounds.right());
+            let lo = (min_p.x + min_sz.x).min(bounds.right());
+            max_p.x = (max_p.x + delta.x).clamp(lo, bounds.right());
         }
         if edge.has_top() {
-            min_p.y = (min_p.y + delta.y).clamp(bounds.top(), max_p.y - min_sz.y);
+            let hi = (max_p.y - min_sz.y).max(bounds.top());
+            min_p.y = (min_p.y + delta.y).clamp(bounds.top(), hi);
         }
         if edge.has_bottom() {
-            max_p.y = (max_p.y + delta.y).clamp(min_p.y + min_sz.y, bounds.bottom());
+            let lo = (min_p.y + min_sz.y).min(bounds.bottom());
+            max_p.y = (max_p.y + delta.y).clamp(lo, bounds.bottom());
         }
         let new_rect = Rect::from_min_max(min_p, max_p);
         cfg.size = [
