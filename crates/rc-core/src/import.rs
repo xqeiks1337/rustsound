@@ -184,7 +184,7 @@ pub async fn import_external_playlist(
             let resp = api.net().get_bytes(&fetch_url, &[]).await?;
             if !resp.status.is_success() {
                 bail!(
-                    "{}: HTTP {}. Проверь доступность ссылки или импортируй CSV / M3U.",
+                    "{}: HTTP {}. Проверь доступность ссылки, вставь список «Исполнитель - Трек» текстом или импортируй CSV / M3U.",
                     platform.title(),
                     resp.status.as_u16()
                 );
@@ -210,7 +210,7 @@ pub async fn import_external_playlist(
     };
     if stubs.is_empty() {
         bail!(
-            "{} не вернул список треков. Проверь, что плейлист публичный и доступен без входа, либо импортируй CSV / M3U.",
+            "{} не вернул список треков (плейлист закрыт или подгружается через JavaScript). Скопируй треки списком «Исполнитель - Трек» в поле ниже или импортируй CSV / M3U.",
             platform.title()
         );
     }
@@ -597,6 +597,68 @@ fn collect_vk_tracks(html: &str, out: &mut Vec<ImportedTrackStub>, wanted: Optio
             break;
         }
     }
+    // Modern VK SSR responses sometimes embed track objects inside `<script>` JSON instead of `data-audio`.
+    if out.is_empty() && wanted.is_none() {
+        collect_vk_json_tracks(html, out, &mut seen);
+    }
+}
+
+fn collect_vk_json_tracks(
+    html: &str,
+    out: &mut Vec<ImportedTrackStub>,
+    seen: &mut std::collections::HashSet<(i64, i64)>,
+) {
+    let mut cursor = html;
+    while out.len() < 1000 {
+        let Some(pos) = cursor
+            .find("\"performer\":")
+            .or_else(|| cursor.find("\"artist\":"))
+        else {
+            break;
+        };
+        let window_start = cursor.floor_char_boundary(pos.saturating_sub(180));
+        let window_end = cursor.floor_char_boundary((pos + 420).min(cursor.len()));
+        let chunk = &cursor[window_start..window_end];
+        let after_key = &cursor[pos..];
+        let next_step = after_key.find(':').map_or(1, |i| i + 1);
+        cursor = &cursor[pos + next_step..];
+
+        let extract_str = |src: &str, key: &str| -> Option<String> {
+            let p = src.find(key)? + key.len();
+            let mut it = serde_json::Deserializer::from_str(&src[p..]).into_iter::<String>();
+            it.next().and_then(Result::ok)
+        };
+        let extract_u64 = |src: &str, key: &str| -> Option<u64> {
+            let p = src.find(key)? + key.len();
+            let rest = src[p..].trim_start();
+            let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
+            digits.parse().ok()
+        };
+        let Some(artist) =
+            extract_str(chunk, "\"performer\":").or_else(|| extract_str(chunk, "\"artist\":"))
+        else {
+            continue;
+        };
+        let Some(title) = extract_str(chunk, "\"title\":") else {
+            continue;
+        };
+        let artist = unescape_basic(artist.trim());
+        let title = unescape_basic(title.trim());
+        if artist.is_empty() || title.is_empty() {
+            continue;
+        }
+        let duration_secs = extract_u64(chunk, "\"duration\":");
+        let id = extract_u64(chunk, "\"id\":").unwrap_or(out.len() as u64 + 1) as i64;
+        let owner = extract_u64(chunk, "\"owner_id\":").unwrap_or(0) as i64;
+        if seen.insert((owner, id)) {
+            out.push(ImportedTrackStub {
+                artist,
+                title,
+                duration_secs,
+                url: None,
+            });
+        }
+    }
 }
 
 fn extract_meta_tracks(html: &str, out: &mut Vec<ImportedTrackStub>) {
@@ -748,6 +810,17 @@ mod tests {
     }
 }
 
+
+#[test]
+fn vk_modern_ssr_json_fallback_extracts_tracks() {
+    let html = r#"<script>window.__STATE__={"items":[{"owner_id":123,"id":456,"performer":"PHARAOH","title":"Black Siemens","duration":195},{"owner_id":123,"id":789,"artist":"Saluki","title":"Огней","duration":210}]};</script>"#;
+    let parsed = parse_external_playlist_html(ExternalPlatform::VkMusic, html);
+    assert_eq!(parsed.len(), 2);
+    assert_eq!(parsed[0].artist, "PHARAOH");
+    assert_eq!(parsed[0].title, "Black Siemens");
+    assert_eq!(parsed[0].duration_secs, Some(195));
+    assert_eq!(parsed[1].artist, "Saluki");
+}
 
 #[test]
 fn yandex_accepts_structured_data_with_artist_first() {

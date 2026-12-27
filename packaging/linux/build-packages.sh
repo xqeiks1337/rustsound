@@ -81,7 +81,7 @@ Section: sound
 Priority: optional
 Architecture: ${DEB_ARCH}
 Depends: libc6 (>= 2.35), libasound2t64 | libasound2, libxkbcommon0, libxkbcommon-x11-0, libx11-6, libx11-xcb1, libxcursor1, libxi6, libxrandr2, libwayland-client0
-Recommends: ffmpeg, pipewire-alsa | pulseaudio-utils, xdg-desktop-portal, libvulkan1, libgl1, libegl1
+Recommends: ffmpeg, pipewire-alsa | pulseaudio-utils, xdg-desktop-portal, libvulkan1, libgl1, libegl1, pkexec | policykit-1, wl-clipboard, xclip, zenity
 Maintainer: Rustsound Contributors <noreply@rustsound.local>
 Description: Native SoundCloud desktop client
  High-performance Rust desktop client for SoundCloud with DSP effects,
@@ -163,6 +163,10 @@ recommends:
   - vulkan-loader
   - mesa-libGL
   - mesa-libEGL
+  - polkit
+  - wl-clipboard
+  - xclip
+  - zenity
 contents:
   - src: "${ABS_BIN_PATH}"
     dst: /usr/bin/rustsound

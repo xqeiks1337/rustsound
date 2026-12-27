@@ -165,9 +165,14 @@ pub(crate) async fn search_cloud(
 ) -> anyhow::Result<SearchResults> {
     let limit = if preview { 7 } else { 30 };
     let mut results = if preview {
+        let (tr_res, pl_res) = tokio::join!(
+            api.search_tracks(query, limit),
+            api.search_playlists(query, 5),
+        );
         SearchResults {
             query: query.to_owned(),
-            tracks: api.search_tracks(query, limit).await?,
+            tracks: tr_res?,
+            playlists: pl_res.unwrap_or_default(),
             ..Default::default()
         }
     } else {
@@ -179,6 +184,17 @@ pub(crate) async fn search_cloud(
                 && !tracks.is_empty()
             {
                 results.tracks = tracks;
+                break;
+            }
+        }
+    }
+    if results.playlists.is_empty() {
+        let pl_limit = if preview { 5 } else { 12 };
+        for alternate in alternate_queries(query) {
+            if let Ok(playlists) = api.search_playlists(&alternate, pl_limit).await
+                && !playlists.is_empty()
+            {
+                results.playlists = playlists;
                 break;
             }
         }

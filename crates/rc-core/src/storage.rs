@@ -1093,22 +1093,47 @@ impl Storage {
     }
 
     pub fn record_play_at(&self, track: &Track, listened_ms: u64, started_at: i64) -> Result<()> {
+        self.upsert_play_at(track, listened_ms, started_at)
+    }
+
+    /// Updates the existing play row for `(track_id, started_at)` so periodic flushes never double-count plays.
+    pub fn upsert_play_at(&self, track: &Track, listened_ms: u64, started_at: i64) -> Result<()> {
         if listened_ms < 1_000 {
             return Ok(());
         }
         let conn = self.conn.lock();
-        conn.execute(
-            "INSERT INTO play_history (track_id, title, artist, artwork_url, started_at, listened_ms)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-            params![
-                track.id as i64,
-                track.title,
-                track.user.display_name(),
-                track.best_artwork_url(),
-                started_at,
-                listened_ms as i64,
-            ],
-        )?;
+        let existing: Option<i64> = conn
+            .query_row(
+                "SELECT id FROM play_history WHERE track_id = ?1 AND started_at = ?2 LIMIT 1",
+                params![track.id as i64, started_at],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if let Some(row_id) = existing {
+            conn.execute(
+                "UPDATE play_history SET listened_ms = MAX(listened_ms, ?1), title = ?2, artist = ?3, artwork_url = ?4 WHERE id = ?5",
+                params![
+                    listened_ms as i64,
+                    track.title,
+                    track.user.display_name(),
+                    track.best_artwork_url(),
+                    row_id,
+                ],
+            )?;
+        } else {
+            conn.execute(
+                "INSERT INTO play_history (track_id, title, artist, artwork_url, started_at, listened_ms)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                params![
+                    track.id as i64,
+                    track.title,
+                    track.user.display_name(),
+                    track.best_artwork_url(),
+                    started_at,
+                    listened_ms as i64,
+                ],
+            )?;
+        }
         Ok(())
     }
 
@@ -1330,6 +1355,25 @@ mod tests {
             themes_dir: root.join("themes"),
             root,
         }
+    }
+
+    #[test]
+    fn upsert_play_at_updates_without_duplicating_rows() {
+        let paths = test_paths("upsert_play");
+        let storage = Storage::open_at(paths.clone()).unwrap();
+        let track = Track {
+            id: 42,
+            title: "Test".into(),
+            ..Default::default()
+        };
+        storage.upsert_play_at(&track, 30_000, 1_700_000_000).unwrap();
+        storage.upsert_play_at(&track, 95_000, 1_700_000_000).unwrap();
+        // Shorter write must not shrink recorded listening duration.
+        storage.upsert_play_at(&track, 45_000, 1_700_000_000).unwrap();
+        let rows = storage.list_play_history();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].listened_ms, 95_000);
+        let _ = std::fs::remove_dir_all(&paths.root);
     }
 
     #[test]

@@ -1,12 +1,14 @@
 # Rustsound
 
-Независимый нативный десктопный клиент SoundCloud для Windows 10/11. Написан на Rust с интерфейсом egui/wgpu, без Electron и Tauri.
+Независимый нативный десктопный клиент SoundCloud для Windows 10/11 и Linux. Написан на Rust с интерфейсом egui/wgpu, без Electron и Tauri.
 
-**v1.2.2 · Windows x64.** Исходники распространяются под GPL-3.0-only. Доступность онлайн-функций зависит от SoundCloud и сети.
+**v1.4.0 · Windows x64 / Linux x86_64 & aarch64.** Исходники распространяются под GPL-3.0-only. Доступность онлайн-функций зависит от SoundCloud и сети.
 
-[Скачать для Windows](https://github.com/xqeiks1337/rustsound/releases/latest) · [Telegram](https://t.me/rustsound) · [Изменения 1.2.2](RELEASE-1.2.2.md)
+[Скачать последний релиз](https://github.com/xqeiks1337/rustsound/releases/latest) · [Telegram](https://t.me/rustsound) · [Изменения 1.4.0](RELEASE-1.4.0.md)
 
 Rustsound is an independent open-source SoundCloud desktop player for Windows. Explore tracks in a scrolling discovery feed, adjust a parametric equalizer, and keep playback controls in a floating mini player. Built with Rust, egui and wgpu.
+
+[Журнал мобильной разработки и решений по дизайну](docs/MOBILE-JOURNAL.md)
 
 ## Возможности
 

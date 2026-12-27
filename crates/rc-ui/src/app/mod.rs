@@ -395,6 +395,7 @@ pub struct RustsoundApp {
     safe_mode: bool,
     has_alpha_compositing: bool,
     glass_gpu_enabled: bool,
+    glass_gpu_disabled_after_error: bool,
     glass_gpu_slot: Arc<Mutex<Option<PendingBackdropUpload>>>,
     last_font_key: (UiMode, FontPreset, Option<String>),
     last_style_key: Option<(bool, bool)>,
@@ -615,6 +616,17 @@ impl RustsoundApp {
         safe_mode: bool,
         preopened_storage: Option<Arc<Storage>>,
     ) -> anyhow::Result<Box<dyn eframe::App>> {
+        Self::launch_with_recovery(cc, tray_rx, tray_snapshot, safe_mode, preopened_storage, None)
+    }
+
+    pub fn launch_with_recovery(
+        cc: &eframe::CreationContext<'_>,
+        tray_rx: Option<Receiver<TrayCommand>>,
+        tray_snapshot: Arc<Mutex<TrayMenuSnapshot>>,
+        safe_mode: bool,
+        preopened_storage: Option<Arc<Storage>>,
+        recovered_backend: Option<String>,
+    ) -> anyhow::Result<Box<dyn eframe::App>> {
         let hwnd = crate::win_dwm::extract_hwnd(cc);
         crate::win_dwm::init_window_dwm(hwnd);
         let monitor_hz = crate::win_dwm::monitor_refresh_hz(hwnd);
@@ -646,6 +658,7 @@ impl RustsoundApp {
             .unwrap_or_else(|| "Software / Unknown".to_string());
         let ctx = cc.egui_ctx.clone();
         let (tx, rx) = std::sync::mpsc::channel();
+        let storage_for_recovery = preopened_storage.clone();
         std::thread::Builder::new()
             .name("rustsound-startup".into())
             .spawn(move || {
@@ -657,6 +670,11 @@ impl RustsoundApp {
                     safe_mode,
                     preopened_storage,
                 );
+                if result.is_ok()
+                    && let (Some(backend), Some(storage)) = (recovered_backend, storage_for_recovery)
+                {
+                    let _ = storage.set_json("graphics_backend_v1", &backend);
+                }
                 let _ = tx.send(result);
                 ctx.request_repaint();
             })?;
@@ -903,6 +921,7 @@ impl RustsoundApp {
                 safe_mode,
                 has_alpha_compositing,
                 glass_gpu_enabled: false,
+                glass_gpu_disabled_after_error: false,
                 glass_gpu_slot: gpu_backdrop_slot,
                 smooth_accent: [1.0, 1.0, 1.0, 1.0],
                 smooth_bass: 0.0,
@@ -1636,6 +1655,7 @@ impl eframe::App for RustsoundApp {
         // pipeline recompile hitches, and always invalidate `active_backdrop_key` on state transitions.
         let main_hidden = crate::win_dwm::is_window_hidden_or_minimized(self.hwnd);
         let use_glass_gpu = !main_hidden
+            && !self.glass_gpu_disabled_after_error
             && self.hub.prefs.onboarding_done
             && matches!(self.hub.auth, AuthPhase::Authenticated(_))
             && !self.safe_mode
@@ -1649,8 +1669,21 @@ impl eframe::App for RustsoundApp {
             && let Some(render_state) = frame.wgpu_render_state()
         {
             if use_glass_gpu {
-                GlassGpuResources::register(render_state, self.glass_gpu_slot.clone());
-                self.images.invalidate_gpu_backdrop();
+                let slot = self.glass_gpu_slot.clone();
+                let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    GlassGpuResources::register(render_state, slot);
+                }));
+                if res.is_ok() {
+                    self.images.invalidate_gpu_backdrop();
+                    self.glass_gpu_enabled = true;
+                } else {
+                    self.glass_gpu_disabled_after_error = true;
+                    self.glass_gpu_enabled = false;
+                    self.hub.push_toast(loc(
+                        "Glass shader disabled for this GPU driver",
+                        "Шейдер стекла отключён для совместимости с драйвером GPU",
+                    ));
+                }
             } else {
                 self.glass_gpu_slot.lock().take();
                 self.images.invalidate_gpu_backdrop();
@@ -1659,8 +1692,8 @@ impl eframe::App for RustsoundApp {
                     .write()
                     .callback_resources
                     .remove::<GlassGpuResources>();
+                self.glass_gpu_enabled = false;
             }
-            self.glass_gpu_enabled = use_glass_gpu;
         }
         let dark_mode = !(self.theme.mode == UiMode::SoundCloudClassic
             && self.theme.classic_variant == ClassicVariant::Light

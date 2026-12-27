@@ -83,6 +83,36 @@ pub(super) fn render_library_page(
                         vis.text_primary,
                     ));
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        let missing_likes = hub.count_missing_offline(&hub.likes);
+                        if !hub.likes.is_empty()
+                            && pill_btn(
+                                ui,
+                                "likes_dl_all",
+                                &if missing_likes == 0 {
+                                    loc("All offline ✓", "Всё оффлайн ✓").to_string()
+                                } else {
+                                    format!(
+                                        "{} ({missing_likes})",
+                                        loc("Download all", "Скачать все")
+                                    )
+                                },
+                                Some(Icon::Download),
+                                Vec2::new(152.0, 28.0),
+                                vis.surface_btn,
+                                vis.surface_hover,
+                                vis.text_primary,
+                                None,
+                                14.0,
+                            )
+                            .clicked()
+                        {
+                            let list = hub.filtered_likes_arc().as_ref().clone();
+                            hub.download_playlist_offline(
+                                audio,
+                                list,
+                                loc("Likes", "Лайки"),
+                            );
+                        }
                         if hub.play_all_pending.is_some() {
                             if ui.button(loc("Cancel", "Отмена")).clicked() {
                                 hub.play_all_pending = None;
@@ -172,6 +202,22 @@ pub(super) fn render_library_page(
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         if pill_btn(
                             ui,
+                            "lib_import_vk_btn",
+                            loc("Import (VK / Spotify / Yandex)", "Импорт (VK / Spotify / Яндекс)"),
+                            Some(Icon::Download),
+                            Vec2::new(208.0, 30.0),
+                            vis.surface_btn,
+                            vis.surface_hover,
+                            vis.text_primary,
+                            None,
+                            15.0,
+                        )
+                        .clicked()
+                        {
+                            hub.open_import_panel();
+                        }
+                        if pill_btn(
+                            ui,
                             "lib_create_local_pl_go",
                             loc("Local Playlist (Offline)", "Локальный плейлист"),
                             Some(Icon::Folder),
@@ -213,17 +259,128 @@ pub(super) fn render_library_page(
                         );
                     });
                 });
+                ui.add_space(10.0);
+                ui.horizontal_wrapped(|ui| {
+                    ui.add(
+                        egui::TextEdit::singleline(&mut hub.playlists_filter_query)
+                            .desired_width(240.0)
+                            .hint_text(loc("Find playlist (title, author)...", "Найти плейлист (название, автор)...")),
+                    );
+                    ui.checkbox(
+                        &mut hub.playlists_mine_only,
+                        loc("Mine only", "Только мои"),
+                    );
+                    for (mode, lbl) in [
+                        (0u8, loc("Default", "По порядку")),
+                        (1u8, loc("A–Z", "Название")),
+                        (2u8, loc("Tracks", "Треков")),
+                    ] {
+                        let act = hub.playlists_sort_mode == mode;
+                        let bg = if act { Color32::WHITE } else { vis.surface_btn };
+                        if pill_btn(
+                            ui,
+                            ("pl_sort", mode),
+                            lbl,
+                            None,
+                            Vec2::new(76.0, 26.0),
+                            bg,
+                            vis.surface_hover,
+                            if act { contrast_fg(bg) } else { vis.text_primary },
+                            None,
+                            13.0,
+                        )
+                        .clicked()
+                        {
+                            hub.playlists_sort_mode = mode;
+                        }
+                    }
+                    if pill_btn(
+                        ui,
+                        "lib_pl_refresh",
+                        loc("Refresh", "Обновить"),
+                        Some(Icon::Refresh),
+                        Vec2::new(112.0, 26.0),
+                        vis.surface_btn,
+                        vis.surface_hover,
+                        vis.text_primary,
+                        None,
+                        13.0,
+                    )
+                    .clicked()
+                    {
+                        hub.load_playlists();
+                    }
+                });
+                if let Some(ref pl_err) = hub.playlists_error.clone() {
+                    ui.add_space(10.0);
+                    Frame::new()
+                        .fill(Color32::from_rgba_unmultiplied(248, 113, 113, 28))
+                        .stroke(Stroke::new(
+                            1.0,
+                            Color32::from_rgba_unmultiplied(248, 113, 113, 120),
+                        ))
+                        .corner_radius(CornerRadius::same(10))
+                        .inner_margin(Margin::same(12))
+                        .show(ui, |ui| {
+                            ui.horizontal_wrapped(|ui| {
+                                ui.label(txt_reg(
+                                    format!("{}: {pl_err}", loc("Playlists failed to load", "Ошибка загрузки плейлистов")),
+                                    12.0,
+                                    Color32::from_rgb(252, 165, 165),
+                                ));
+                                if ui.button(loc("Retry", "Повторить")).clicked() {
+                                    hub.load_playlists();
+                                }
+                            });
+                        });
+                }
                 ui.add_space(14.0);
                 if hub.loading_playlists && hub.playlists.is_empty() {
                     ui.spinner();
                 } else {
-                    let pls = hub.playlists.clone();
-                    ui.horizontal_wrapped(|ui| {
-                        ui.spacing_mut().item_spacing = Vec2::new(18.0, 22.0);
-                        for pl in pls {
-                            draw_borderless_playlist_tile(ui, &pl, hub, images, vis);
-                        }
-                    });
+                    let q = hub.playlists_filter_query.trim().to_lowercase();
+                    let my_id = hub.api.current_profile().map(|p| p.id).unwrap_or(0);
+                    let mut pls: Vec<_> = hub
+                        .playlists
+                        .iter()
+                        .filter(|pl| {
+                            if hub.playlists_mine_only && my_id != 0 && pl.user.id != my_id {
+                                return false;
+                            }
+                            if q.is_empty() {
+                                return true;
+                            }
+                            pl.title.to_lowercase().contains(&q)
+                                || pl.user.display_name().to_lowercase().contains(&q)
+                        })
+                        .cloned()
+                        .collect();
+                    match hub.playlists_sort_mode {
+                        1 => pls.sort_by_key(|a| a.title.to_lowercase()),
+                        2 => pls.sort_by_key(|a| std::cmp::Reverse(a.track_count)),
+                        _ => {}
+                    }
+                    if pls.is_empty() {
+                        ui.label(txt_reg(
+                            if q.is_empty() && !hub.playlists_mine_only {
+                                loc(
+                                    "No playlists found. Create one, refresh, or import from VK / Spotify.",
+                                    "Плейлистов пока нет. Создай свой, нажми «Обновить» или импортируй из VK / Spotify.",
+                                )
+                            } else {
+                                loc("No playlists match this filter", "По этому фильтру плейлисты не найдены")
+                            },
+                            13.0,
+                            vis.text_secondary,
+                        ));
+                    } else {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing = Vec2::new(18.0, 22.0);
+                            for pl in pls {
+                                draw_borderless_playlist_tile(ui, &pl, hub, images, vis);
+                            }
+                        });
+                    }
                 }
                 if let Some(ref corrupt_err) = hub.local_playlists_corrupt_error.clone() {
                     ui.add_space(12.0);
@@ -315,6 +472,27 @@ pub(super) fn render_library_page(
                                         .clicked()
                                         {
                                             hub.sync_local_playlist_to_soundcloud(lp.id);
+                                        }
+                                        if !lp.tracks.is_empty()
+                                            && pill_btn(
+                                                ui,
+                                                ("lp_dl", lp.id),
+                                                loc("Offline", "Скачать"),
+                                                Some(Icon::Download),
+                                                Vec2::new(92.0, 26.0),
+                                                vis.surface_hover,
+                                                vis.surface_hover,
+                                                vis.text_primary,
+                                                None,
+                                                6.0,
+                                            )
+                                            .clicked()
+                                        {
+                                            hub.download_playlist_offline(
+                                                audio,
+                                                lp.tracks.clone(),
+                                                &lp.title,
+                                            );
                                         }
                                         if !lp.tracks.is_empty()
                                             && pill_btn(

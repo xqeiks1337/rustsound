@@ -87,9 +87,12 @@ pub struct PersistedStrategyEntry {
     pub latency_ms: u64,
 }
 
-/// Caches the winning DPI-bypass strategy + IP per host group with automatic 10-minute expiration.
+/// Caches the winning DPI-bypass strategy + IP per `(network_profile, host_group)` with automatic
+/// 10-minute expiration, EWMA RTT smoothing, and negative IP cooldowns for broken CDN edges.
 pub struct StrategyCache {
-    entries: RwLock<HashMap<HostGroup, WinningRoute>>,
+    entries: RwLock<HashMap<(String, HostGroup), WinningRoute>>,
+    ip_cooldowns: RwLock<HashMap<IpAddr, (u32, Instant)>>,
+    active_profile: RwLock<String>,
     ttl: Duration,
 }
 
@@ -103,13 +106,48 @@ impl StrategyCache {
     pub fn new(ttl: Duration) -> Self {
         Self {
             entries: RwLock::new(HashMap::new()),
+            ip_cooldowns: RwLock::new(HashMap::new()),
+            active_profile: RwLock::new("default".to_string()),
             ttl,
         }
     }
 
+    pub fn set_network_profile(&self, profile: impl Into<String>) {
+        let next = profile.into();
+        let clean = if next.trim().is_empty() {
+            "default".to_string()
+        } else {
+            next.trim().to_string()
+        };
+        *self.active_profile.write() = clean;
+    }
+
+    pub fn network_profile(&self) -> String {
+        self.active_profile.read().clone()
+    }
+
+    pub fn record_ip_failure(&self, ip: IpAddr) {
+        let mut guard = self.ip_cooldowns.write();
+        let (fails, _) = guard.get(&ip).copied().unwrap_or((0, Instant::now()));
+        let next_fails = fails.saturating_add(1);
+        let backoff_secs = (30u64 * (1u64 << next_fails.min(3))).min(300);
+        guard.insert(ip, (next_fails, Instant::now() + Duration::from_secs(backoff_secs)));
+    }
+
+    pub fn record_ip_success(&self, ip: IpAddr) {
+        self.ip_cooldowns.write().remove(&ip);
+    }
+
+    pub fn is_ip_cooled_down(&self, ip: IpAddr) -> bool {
+        let now = Instant::now();
+        let guard = self.ip_cooldowns.read();
+        guard.get(&ip).is_some_and(|(_, until)| now < *until)
+    }
+
     pub fn get(&self, group: HostGroup) -> Option<WinningRoute> {
+        let profile = self.network_profile();
         let guard = self.entries.read();
-        guard.get(&group).and_then(|entry| {
+        guard.get(&(profile, group)).and_then(|entry| {
             if entry.updated_at.elapsed() < self.ttl {
                 Some(entry.clone())
             } else {
@@ -125,30 +163,44 @@ impl StrategyCache {
         preferred_ip: Option<IpAddr>,
         latency_ms: u64,
     ) {
-        self.entries.write().insert(
-            group,
+        let profile = self.network_profile();
+        let mut guard = self.entries.write();
+        let ewma_ms = guard
+            .get(&(profile.clone(), group))
+            .filter(|prev| prev.strategy == strategy && prev.updated_at.elapsed() < self.ttl)
+            .map(|prev| (prev.latency_ms * 7 + latency_ms * 3) / 10)
+            .unwrap_or(latency_ms);
+        if let Some(ip) = preferred_ip {
+            self.ip_cooldowns.write().remove(&ip);
+        }
+        guard.insert(
+            (profile, group),
             WinningRoute {
                 strategy,
                 preferred_ip,
-                latency_ms,
+                latency_ms: ewma_ms,
                 updated_at: Instant::now(),
             },
         );
     }
 
     pub fn invalidate(&self, group: HostGroup) {
-        self.entries.write().remove(&group);
+        let profile = self.network_profile();
+        self.entries.write().remove(&(profile, group));
     }
 
     pub fn clear(&self) {
         self.entries.write().clear();
+        self.ip_cooldowns.write().clear();
     }
 
     pub fn export_persisted(&self) -> Vec<PersistedStrategyEntry> {
+        let profile = self.network_profile();
         self.entries
             .read()
             .iter()
-            .map(|(&group, route)| PersistedStrategyEntry {
+            .filter(|((p, _), _)| *p == profile)
+            .map(|(&(_, group), route)| PersistedStrategyEntry {
                 group,
                 strategy: route.strategy,
                 preferred_ip: route.preferred_ip.map(|ip| ip.to_string()),
@@ -158,10 +210,11 @@ impl StrategyCache {
     }
 
     pub fn import_persisted(&self, entries: &[PersistedStrategyEntry]) {
+        let profile = self.network_profile();
         let mut guard = self.entries.write();
         for e in entries {
             guard.insert(
-                e.group,
+                (profile.clone(), e.group),
                 WinningRoute {
                     strategy: e.strategy,
                     preferred_ip: e.preferred_ip.as_deref().and_then(|s| s.parse().ok()),

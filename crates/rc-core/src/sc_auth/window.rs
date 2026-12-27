@@ -572,8 +572,10 @@ async fn cdp_query_cookies(ws_url: &str, method: &str) -> Result<BrowserSession>
     let mut sock = connect_browser_socket(ws_url).await?;
     let payload = if method == "Storage.getCookies" {
         br#"{"id":1,"method":"Storage.getCookies","params":{}}"#.as_slice()
+    } else if method == "Network.getAllCookies" {
+        br#"{"id":1,"method":"Network.getAllCookies","params":{}}"#.as_slice()
     } else {
-        br#"{"id":1,"method":"Network.getCookies","params":{"urls":["https://soundcloud.com","https://api-v2.soundcloud.com","https://secure.soundcloud.com"]}}"#.as_slice()
+        br#"{"id":1,"method":"Network.getCookies","params":{"urls":["https://soundcloud.com","https://api-v2.soundcloud.com","https://secure.soundcloud.com","https://api-auth.soundcloud.com"]}}"#.as_slice()
     };
     let raw = browser_socket_request(&mut sock, 1, payload)
         .await?
@@ -619,18 +621,20 @@ async fn chromium_session(port: u16) -> Result<BrowserSession> {
             if matches!(target["type"].as_str(), Some("page" | "webview"))
                 && let Some(ws) = target["webSocketDebuggerUrl"].as_str()
             {
-                match cdp_query_cookies(ws, "Network.getCookies").await {
-                    Ok(mut session) if session.oauth_token.is_some() => {
-                        session.user_agent = ua;
-                        return Ok(session);
-                    }
-                    Ok(session) => {
-                        any_ok = true;
-                        if fallback_cookies.is_empty() && !session.cookies.is_empty() {
-                            fallback_cookies = session.cookies;
+                for method in ["Network.getCookies", "Network.getAllCookies"] {
+                    match cdp_query_cookies(ws, method).await {
+                        Ok(mut session) if session.oauth_token.is_some() => {
+                            session.user_agent = ua;
+                            return Ok(session);
                         }
+                        Ok(session) => {
+                            any_ok = true;
+                            if fallback_cookies.is_empty() && !session.cookies.is_empty() {
+                                fallback_cookies = session.cookies;
+                            }
+                        }
+                        Err(err) => failure = failure.or(Some(err)),
                     }
-                    Err(err) => failure = failure.or(Some(err)),
                 }
             }
         }
@@ -870,9 +874,9 @@ async fn start_browser(
     pac_url: &str,
     url: &str,
 ) -> Result<(BrowserProcess, u16)> {
-    std::fs::create_dir_all(profile_dir).context("РќРµ СѓРґР°Р»РѕСЃСЊ СЃРѕР·РґР°С‚СЊ РїСЂРѕС„РёР»СЊ РІС…РѕРґР°")?;
+    std::fs::create_dir_all(profile_dir).context("Не удалось создать профиль входа")?;
     let port = std::net::TcpListener::bind("127.0.0.1:0")
-        .context("РќРµ СѓРґР°Р»РѕСЃСЊ РІС‹РґРµР»РёС‚СЊ Р»РѕРєР°Р»СЊРЅС‹Р№ РїРѕСЂС‚")?
+        .context("Не удалось выделить локальный порт")?
         .local_addr()?
         .port();
     let mut cmd = std::process::Command::new(&browser.exe);
@@ -913,17 +917,17 @@ async fn start_browser(
         if ready {
             return Ok((process, port));
         }
-        anyhow::ensure!(state != BrowserState::Closed, "Р±СЂР°СѓР·РµСЂ СЃСЂР°Р·Сѓ Р·Р°РєСЂС‹Р»СЃСЏ");
+        anyhow::ensure!(state != BrowserState::Closed, "браузер сразу закрылся");
         if state == BrowserState::Open {
             window_since.get_or_insert_with(std::time::Instant::now);
         }
         anyhow::ensure!(
             window_since.is_none_or(|since| since.elapsed() < Duration::from_secs(12)),
-            "Р±СЂР°СѓР·РµСЂ РЅРµ РґР°С‘С‚ РїСЂРѕРіСЂР°РјРјРµ СѓРІРёРґРµС‚СЊ РІС…РѕРґ (DevTools Р·Р°Р±Р»РѕРєРёСЂРѕРІР°РЅ)"
+            "браузер не даёт программе увидеть вход (DevTools заблокирован)"
         );
         anyhow::ensure!(
             started.elapsed() < Duration::from_secs(45),
-            "Р±СЂР°СѓР·РµСЂ РЅРµ РѕС‚РєСЂС‹Р» РѕРєРЅРѕ Р·Р° 45 СЃРµРєСѓРЅРґ"
+            "браузер не открыл окно за 45 секунд"
         );
         tokio::time::sleep(Duration::from_millis(75)).await;
     }
@@ -1022,7 +1026,7 @@ impl SoundCloudWindow {
 
         let bridge = rc_net::start_local_bridge(net.clone(), 0)
             .await
-            .context("РќРµ СѓРґР°Р»РѕСЃСЊ Р·Р°РїСѓСЃС‚РёС‚СЊ Р»РѕРєР°Р»СЊРЅС‹Р№ РјРѕСЃС‚ РѕР±С…РѕРґР° РґР»СЏ Р±СЂР°СѓР·РµСЂР°")?;
+            .context("Не удалось запустить локальный мост обхода для браузера")?;
 
         // Warm bypass routes concurrently in the background so the browser window opens immediately.
         let net_warm = net.clone();
@@ -1200,7 +1204,7 @@ where
     #[cfg(any(target_os = "windows", target_os = "linux"))]
     {
         on_stage(LoginStage::LaunchingBrowser(
-            "Р±СЂР°СѓР·РµСЂ РїРѕ СѓРјРѕР»С‡Р°РЅРёСЋ".to_string(),
+            "браузер по умолчанию".to_string(),
         ));
         let mut window = SoundCloudWindow::open(
             &net,
@@ -1231,7 +1235,7 @@ where
                 }
                 Err(err) => {
                     if started_at.elapsed() >= Duration::from_secs(10) {
-                        browser_error = Some(err.context("РќРµ СѓРґР°Р»РѕСЃСЊ РїСЂРѕС‡РёС‚Р°С‚СЊ СЃРµСЃСЃРёСЋ РёР· Р±СЂР°СѓР·РµСЂР°"));
+                        browser_error = Some(err.context("Не удалось прочитать сессию из браузера"));
                     }
                     BrowserSession::default()
                 }
@@ -1256,7 +1260,7 @@ where
                         return Ok(profile);
                     }
                     Ok(Err(e)) => e,
-                    Err(_) => anyhow!("SoundCloud РЅРµ РїРѕРґС‚РІРµСЂРґРёР» СЃРµСЃСЃРёСЋ РІРѕРІСЂРµРјСЏ"),
+                    Err(_) => anyhow!("SoundCloud не подтвердил сессию вовремя"),
                 };
                 on_stage(LoginStage::VerificationRetrying {
                     reason: format!("{err:#}"),

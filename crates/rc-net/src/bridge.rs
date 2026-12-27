@@ -356,6 +356,11 @@ async fn handle_http_connect(
     if method.eq_ignore_ascii_case("GET")
         && (target == "/proxy.pac" || target.ends_with("/proxy.pac"))
     {
+        let extra_oauth = if net.config().auth_proxy_oauth_providers {
+            " ||\n                   dnsDomainIs(host, \"accounts.google.com\") || shExpMatch(host, \"*.accounts.google.com\") ||\n                   dnsDomainIs(host, \"oauth2.googleapis.com\") ||\n                   dnsDomainIs(host, \"appleid.apple.com\")"
+        } else {
+            ""
+        };
         let pac = format!(
             "function FindProxyForURL(url, host) {{\n\
                host = host.toLowerCase().replace(/\\.$/, \"\");\n\
@@ -364,7 +369,7 @@ async fn handle_http_connect(
                    dnsDomainIs(host, \"sc-static.net\") || shExpMatch(host, \"*.sc-static.net\") ||\n\
                    dnsDomainIs(host, \"soundcloud.cloud\") || shExpMatch(host, \"*.soundcloud.cloud\") ||\n\
                    dnsDomainIs(host, \"captcha-delivery.com\") || shExpMatch(host, \"*.captcha-delivery.com\") ||\n\
-                   dnsDomainIs(host, \"datadome.co\") || shExpMatch(host, \"*.datadome.co\")) {{\n\
+                   dnsDomainIs(host, \"datadome.co\") || shExpMatch(host, \"*.datadome.co\"){extra_oauth}) {{\n\
                  return \"PROXY 127.0.0.1:{bridge_port}; DIRECT\";\n\
                }}\n\
                return \"DIRECT\";\n\

@@ -90,8 +90,6 @@ fn main() {
     let smoke_exit = args.iter().any(|a| a == "--smoke-exit");
     let post_update = args.iter().any(|a| a == "--post-update");
     let backend_override = std::env::var("RUSTSOUND_BACKEND").ok();
-    let warp_mode = args.iter().any(|arg| arg == "--safe-warp");
-    let safe_mode = warp_mode || args.iter().any(|arg| arg == "--safe" || arg == "--safe-mode");
     let urls: Vec<&String> = args
         .iter()
         .filter(|arg| rc_core::ipc::is_soundcloud_url(arg))
@@ -103,25 +101,50 @@ fn main() {
         None => return,
     };
     let preopened_storage = rc_core::Storage::open().ok();
-    let saved_backend = preopened_storage.as_ref()
-        .and_then(|storage| storage.get_json::<String>("graphics_backend_v1"));
+    let reset_graphics = args.iter().any(|arg| arg == "--reset-graphics");
+    if reset_graphics
+        && let Some(storage) = preopened_storage.as_ref()
+    {
+        let _ = storage.set_json("graphics_backend_v1", &Option::<String>::None);
+    }
+    let saved_backend = if reset_graphics {
+        None
+    } else {
+        preopened_storage
+            .as_ref()
+            .and_then(|storage| storage.get_json::<String>("graphics_backend_v1"))
+    };
     let requested = backend_override.as_deref().or(saved_backend.as_deref());
+    let startup_retry = args.iter().any(|arg| arg == "--startup-retry");
+    let warp_mode = args.iter().any(|arg| arg == "--safe-warp")
+        || requested.is_some_and(|value| value.eq_ignore_ascii_case("software") || value.eq_ignore_ascii_case("warp"));
+    let dx12_opaque = args.iter().any(|arg| arg == "--dx12-opaque")
+        || requested.is_some_and(|value| value.eq_ignore_ascii_case("dx12-opaque"));
     let force_gl = args.iter().any(|arg| arg == "--gl")
         || requested.is_some_and(|value| value.eq_ignore_ascii_case("gl"));
-    let force_vulkan = requested.is_some_and(|value| value.eq_ignore_ascii_case("vulkan"));
+    let force_vulkan = args.iter().any(|arg| arg == "--vulkan")
+        || requested.is_some_and(|value| value.eq_ignore_ascii_case("vulkan"));
+    let safe_mode = warp_mode
+        || dx12_opaque
+        || force_gl
+        || force_vulkan
+        || args.iter().any(|arg| arg == "--safe" || arg == "--safe-mode");
     let stage = if warp_mode {
         "software"
-    } else if safe_mode {
-        "safe"
     } else if force_gl {
         "gl"
     } else if force_vulkan {
         "vulkan"
+    } else if dx12_opaque {
+        "dx12-opaque"
+    } else if args.iter().any(|arg| arg == "--safe" || arg == "--safe-mode") {
+        "safe"
     } else {
         "normal"
     };
+    crash::set_crash_graphics_context(stage, "initializing");
     startup_log(stage, "Starting UI");
-    if !args.iter().any(|arg| arg == "--startup-retry") {
+    if !startup_retry {
         for url in urls {
             if rc_core::ipc::queue_soundcloud_url(url).is_err() {
                 show_startup_error("Не удалось передать ссылку SoundCloud.");
@@ -174,27 +197,36 @@ fn main() {
                             .ok_or_else(|| "Microsoft WARP adapter unavailable".to_string())
                     }));
                     wgpu::Backends::DX12
-                } else if safe_mode {
-                    wgpu::Backends::VULKAN | wgpu::Backends::GL
                 } else if force_gl {
                     wgpu::Backends::GL
                 } else if force_vulkan {
                     wgpu::Backends::VULKAN
+                } else if dx12_opaque {
+                    wgpu::Backends::DX12
+                } else if safe_mode {
+                    wgpu::Backends::VULKAN | wgpu::Backends::GL
                 } else {
                     wgpu::Backends::DX12
                 };
-                if !safe_mode && !force_gl && !force_vulkan {
+                if stage == "normal" {
                     setup
                         .instance_descriptor
                         .backend_options
                         .dx12
                         .presentation_system = wgpu::Dx12SwapchainKind::DxgiFromVisual;
                     startup_log(stage, "DX12 presentation_system = DxgiFromVisual");
+                } else if dx12_opaque || warp_mode {
+                    setup
+                        .instance_descriptor
+                        .backend_options
+                        .dx12
+                        .presentation_system = wgpu::Dx12BackendOptions::default().presentation_system;
+                    startup_log(stage, &format!("DX12 presentation_system = default ({stage})"));
                 }
             }
             #[cfg(not(target_os = "windows"))]
             {
-                setup.instance_descriptor.backends = if safe_mode || force_gl {
+                setup.instance_descriptor.backends = if force_gl || safe_mode {
                     wgpu::Backends::GL
                 } else {
                     wgpu::Backends::VULKAN
@@ -206,31 +238,35 @@ fn main() {
             }
             setup.power_preference = wgpu::PowerPreference::LowPower;
             setup.device_descriptor = Arc::new(|adapter| {
-                let base_limits = if adapter.get_info().backend == wgpu::Backend::Gl {
+                let info = adapter.get_info();
+                let base_limits = if info.backend == wgpu::Backend::Gl {
                     wgpu::Limits::downlevel_webgl2_defaults()
+                } else if info.backend == wgpu::Backend::Vulkan || info.device_type == wgpu::DeviceType::Cpu {
+                    wgpu::Limits::downlevel_defaults()
                 } else {
                     wgpu::Limits::default()
                 };
+                let mut required_limits = base_limits.using_resolution(adapter.limits());
+                required_limits.max_texture_dimension_2d =
+                    adapter.limits().max_texture_dimension_2d.min(8192);
                 wgpu::DeviceDescriptor {
                     label: Some("rustsound wgpu device"),
-                    required_limits: wgpu::Limits {
-                        max_texture_dimension_2d: adapter.limits().max_texture_dimension_2d.min(8192),
-                        ..base_limits
-                    },
+                    required_limits,
                     memory_hints: wgpu::MemoryHints::MemoryUsage,
                     ..Default::default()
                 }
             });
         }
 
-        let _ = (force_gl, force_vulkan);
+        let _ = (force_gl, force_vulkan, dx12_opaque);
+        let use_transparent = !safe_mode && !use_ssd_decorations;
         let mut viewport = egui::ViewportBuilder::default()
             .with_title("Rustsound")
             .with_app_id("rustsound")
             .with_inner_size(initial_size)
             .with_min_inner_size(initial_min_size)
             .with_decorations(use_ssd_decorations)
-            .with_transparent(!safe_mode && !use_ssd_decorations)
+            .with_transparent(use_transparent)
             .with_visible(!start_minimized || _tray_guard.is_none());
         if let Some(pos) = initial_pos {
             viewport = viewport.with_position(pos);
@@ -254,17 +290,29 @@ fn main() {
                 "Rustsound",
                 native_options,
                 Box::new(move |cc| {
+                    let adapter_label = cc
+                        .wgpu_render_state
+                        .as_ref()
+                        .map(|rs| {
+                            let info = rs.adapter.get_info();
+                            format!("{} ({:?}, {})", info.name, info.backend, info.driver_info)
+                        })
+                        .unwrap_or_else(|| "Software / Unknown".to_string());
+                    crash::set_crash_graphics_context(stage, &adapter_label);
+                    startup_log(stage, &format!("Adapter ready: {adapter_label}"));
                     let hwnd = rc_ui::win_dwm::extract_hwnd(cc);
                     let idle_snapshot = tray_snap_for_app.clone();
                     let egui_ctx = cc.egui_ctx.clone();
                     let egui_ctx_smoke = egui_ctx.clone();
                     *wake_for_app.lock() = Some(Arc::new(move || egui_ctx.request_repaint()));
-                    let app = RustsoundApp::launch(
+                    let recovered_backend = (startup_retry && stage != "normal").then(|| stage.to_string());
+                    let app = RustsoundApp::launch_with_recovery(
                         cc,
                         tray_rx,
                         tray_snap_for_app,
                         safe_mode,
                         preopened_storage.take(),
+                        recovered_backend,
                     )
                     .map_err(|error| {
                         *init_error.lock() = Some(format!("{error:#}"));
@@ -298,11 +346,13 @@ fn main() {
     match run_result {
         Ok(Ok(())) => {}
         other => {
-            let reason = match &other {
-                Ok(Err(e)) => e.clone(),
+            let panic_summary = crash::last_panic_summary();
+            let reason = match (&other, panic_summary.as_deref()) {
+                (Ok(Err(e)), _) => crash::sanitize_diagnostic_text(e),
+                (_, Some(p)) => format!("Panic: {p}"),
                 _ => "Сбой инициализации графики (GPU)".to_string(),
             };
-            let init_error = app_init_error.lock().take();
+            let init_error = app_init_error.lock().take().map(|e| crash::sanitize_diagnostic_text(&e));
             startup_log(stage, init_error.as_deref().unwrap_or(&reason));
             let log_hint = if cfg!(target_os = "windows") {
                 "%TEMP%\\Rustsound-Startup.log"
@@ -310,17 +360,11 @@ fn main() {
                 "/tmp/Rustsound-Startup.log"
             };
             if let Some(error) = init_error {
-                show_startup_error(&format!(
+                show_startup_error_with_copy(&format!(
                     "Не удалось открыть Rustsound.\n\n{error}\n\nЖурнал: {log_hint}"
-                ));
-            } else if !warp_mode {
-                let next_stage = if safe_mode {
-                    "--safe-warp"
-                } else if cfg!(target_os = "linux") && !force_gl {
-                    "--gl"
-                } else {
-                    "--safe"
-                };
+                ), &reason);
+            } else if let Some(next_stage) = next_gpu_fallback_flag(stage, cfg!(target_os = "windows")) {
+                startup_log(stage, &format!("Retrying with {next_stage}"));
                 // Event loop permits one instance per process.
                 drop(_tray_guard);
                 drop(_instance_guard);
@@ -329,12 +373,15 @@ fn main() {
                     cmd.args(args.iter().filter(|arg| {
                         !matches!(
                             arg.as_str(),
-                            "--gl"
+                            "--dx12-opaque"
+                                | "--vulkan"
+                                | "--gl"
                                 | "--safe"
                                 | "--safe-mode"
                                 | "--safe-warp"
                                 | "--startup-retry"
                                 | "--post-update"
+                                | "--reset-graphics"
                         )
                     }))
                     .arg(next_stage)
@@ -346,14 +393,14 @@ fn main() {
                     cmd.spawn()
                 }) {
                     Ok(_) => return,
-                    Err(error) => show_startup_error(&format!(
+                    Err(error) => show_startup_error_with_copy(&format!(
                         "Не удалось запустить режим совместимости: {error}\n\nЖурнал: {log_hint}"
-                    )),
+                    ), &reason),
                 }
             } else {
-                show_startup_error(&format!(
+                show_startup_error_with_copy(&format!(
                     "Не удалось открыть окно Rustsound через программный рендерер.\n\n{reason}\n\nЖурнал: {log_hint}"
-                ));
+                ), &reason);
             }
             std::process::exit(1);
         }
@@ -467,6 +514,136 @@ fn startup_log(stage: &str, message: &str) {
     if let Ok(mut log) = std::fs::OpenOptions::new().append(true).create(true).open(path) {
         let _ = writeln!(log, "[{stage}] {message}");
     }
+}
+
+fn next_gpu_fallback_flag(stage: &str, is_windows: bool) -> Option<&'static str> {
+    if is_windows {
+        match stage {
+            "normal" => Some("--dx12-opaque"),
+            "dx12-opaque" => Some("--vulkan"),
+            "vulkan" | "safe" => Some("--gl"),
+            "gl" => Some("--safe-warp"),
+            _ => None,
+        }
+    } else {
+        match stage {
+            "normal" | "vulkan" => Some("--gl"),
+            "gl" | "safe" => Some("--safe-warp"),
+            _ => None,
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn copy_diagnostic_to_clipboard(text: &str) -> bool {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+    let Ok(mut child) = Command::new("clip")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+    else {
+        return false;
+    };
+    if let Some(mut stdin) = child.stdin.take() {
+        // UTF-16LE with BOM preserves Cyrillic in Windows clip.exe.
+        let mut bytes = Vec::with_capacity(2 + text.len() * 2);
+        bytes.extend_from_slice(&[0xFF, 0xFE]);
+        for u in text.encode_utf16() {
+            bytes.extend_from_slice(&u.to_le_bytes());
+        }
+        let _ = stdin.write_all(&bytes);
+    }
+    child.wait().is_ok_and(|s| s.success())
+}
+
+#[cfg(target_os = "windows")]
+fn show_startup_error_with_copy(message: &str, detail: &str) {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        IDYES, MB_ICONERROR, MB_YESNO, MessageBoxW,
+    };
+    let full = format!("{message}\n\nСкопировать диагностику в буфер обмена?");
+    let text: Vec<u16> = full.encode_utf16().chain([0]).collect();
+    let title: Vec<u16> = "Rustsound".encode_utf16().chain([0]).collect();
+    let choice = unsafe {
+        MessageBoxW(
+            std::ptr::null_mut(),
+            text.as_ptr(),
+            title.as_ptr(),
+            MB_YESNO | MB_ICONERROR,
+        )
+    };
+    if choice == IDYES {
+        let log_path = std::env::temp_dir().join("Rustsound-Startup.log");
+        let log_tail = std::fs::read_to_string(&log_path)
+            .ok()
+            .map(|s| {
+                let lines: Vec<&str> = s.lines().collect();
+                let start = lines.len().saturating_sub(40);
+                lines[start..].join("\n")
+            })
+            .unwrap_or_default();
+        let report = format!(
+            "Rustsound {} Startup Diagnostic\nReason: {detail}\n\n--- Rustsound-Startup.log (tail) ---\n{log_tail}",
+            env!("CARGO_PKG_VERSION")
+        );
+        let _ = copy_diagnostic_to_clipboard(&crash::sanitize_diagnostic_text(&report));
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+fn copy_diagnostic_linux(text: &str) -> bool {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+    for (bin, args) in [
+        ("wl-copy", &[][..]),
+        ("xclip", &["-selection", "clipboard"][..]),
+        ("xsel", &["--clipboard", "--input"][..]),
+    ] {
+        let Ok(mut child) = Command::new(bin)
+            .args(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+        else {
+            continue;
+        };
+        if let Some(mut stdin) = child.stdin.take() {
+            let _ = stdin.write_all(text.as_bytes());
+        }
+        if child.wait().is_ok_and(|s| s.success()) {
+            return true;
+        }
+    }
+    false
+}
+
+#[cfg(not(target_os = "windows"))]
+fn show_startup_error_with_copy(message: &str, detail: &str) {
+    let log_path = std::env::temp_dir().join("Rustsound-Startup.log");
+    let log_tail = std::fs::read_to_string(&log_path)
+        .ok()
+        .map(|s| {
+            let lines: Vec<&str> = s.lines().collect();
+            let start = lines.len().saturating_sub(40);
+            lines[start..].join("\n")
+        })
+        .unwrap_or_default();
+    let report = crash::sanitize_diagnostic_text(&format!(
+        "Rustsound {} Startup Diagnostic\nReason: {detail}\n\n--- Rustsound-Startup.log (tail) ---\n{log_tail}",
+        env!("CARGO_PKG_VERSION")
+    ));
+    let diag_path = std::env::temp_dir().join("Rustsound-Startup-Diagnostic.txt");
+    let _ = std::fs::write(&diag_path, &report);
+    let copied = copy_diagnostic_linux(&report);
+    let extra = if copied {
+        format!("\n\nОчищенная диагностика скопирована в буфер и сохранена:\n{}", diag_path.display())
+    } else {
+        format!("\n\nОчищенная диагностика сохранена:\n{}", diag_path.display())
+    };
+    show_startup_error(&format!("{message}{extra}"));
 }
 
 #[cfg(target_os = "windows")]
@@ -844,4 +1021,25 @@ fn setup_system_tray(
     _tray_snapshot: Arc<Mutex<TrayMenuSnapshot>>,
 ) -> (Option<()>, Option<Receiver<TrayCommand>>) {
     (None, None)
+}
+
+#[cfg(test)]
+mod startup_tests {
+    use super::next_gpu_fallback_flag;
+
+    #[test]
+    fn windows_gpu_fallback_chain_progresses_cleanly() {
+        assert_eq!(next_gpu_fallback_flag("normal", true), Some("--dx12-opaque"));
+        assert_eq!(next_gpu_fallback_flag("dx12-opaque", true), Some("--vulkan"));
+        assert_eq!(next_gpu_fallback_flag("vulkan", true), Some("--gl"));
+        assert_eq!(next_gpu_fallback_flag("gl", true), Some("--safe-warp"));
+        assert_eq!(next_gpu_fallback_flag("software", true), None);
+    }
+
+    #[test]
+    fn linux_gpu_fallback_chain_progresses_cleanly() {
+        assert_eq!(next_gpu_fallback_flag("normal", false), Some("--gl"));
+        assert_eq!(next_gpu_fallback_flag("gl", false), Some("--safe-warp"));
+        assert_eq!(next_gpu_fallback_flag("software", false), None);
+    }
 }

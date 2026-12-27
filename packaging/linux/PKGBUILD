@@ -1,7 +1,7 @@
 # Maintainer: Rustsound Contributors
 # Arch Linux / Manjaro / CachyOS / EndeavourOS / AUR package template
 pkgname=rustsound-bin
-pkgver=1.3.0
+pkgver=1.4.0
 pkgrel=1
 pkgdesc="Native SoundCloud desktop client with DSP, live wallpapers, MPRIS2, and anti-block networking"
 arch=('x86_64' 'aarch64')
@@ -19,6 +19,10 @@ optdepends=(
     'kwallet: KDE Wallet Secret Service keyring storage'
     'xdg-desktop-portal: Wayland file dialogs, color picker, and global shortcuts'
     'discord: Rich Presence integration'
+    'polkit: privilege elevation for optional nfqws2 DPI bypass helper'
+    'wl-clipboard: copy startup/crash diagnostics on Wayland'
+    'xclip: copy startup/crash diagnostics on X11'
+    'zenity: graphical startup error dialogs'
 )
 provides=('rustsound')
 conflicts=('rustsound' 'rustsound-git')

@@ -371,23 +371,93 @@ impl SoundCloudApi {
     }
 
     pub async fn get_my_playlists(&self, limit: usize) -> Result<Vec<Playlist>> {
-        let val = self
-            .get_api_value(&format!("/me/library/all?limit={limit}"))
-            .await?;
+        let cap = limit.clamp(100, 500);
         let mut playlists = Vec::new();
-        if let Some(coll) = val.get("collection").and_then(|c| c.as_array()) {
-            for entry in coll {
-                if is_ad_or_promoted(entry) {
-                    continue;
+        let mut seen = std::collections::HashSet::new();
+        let mut lib_err: Option<anyhow::Error> = None;
+
+        // 1. Paginate `/me/library/all` so saved/liked playlists past the first 30 items load reliably.
+        let mut next_ep = Some("/me/library/all?limit=100&linked_partitioning=1".to_string());
+        for _ in 0..10 {
+            let Some(ep) = next_ep.take() else { break };
+            match self.get_api_value(&ep).await {
+                Ok(val) => {
+                    if let Some(coll) = val.get("collection").and_then(|c| c.as_array()) {
+                        for entry in coll {
+                            if is_ad_or_promoted(entry) {
+                                continue;
+                            }
+                            if let Some(pl_val) = entry.get("playlist")
+                                && let Ok(pl) = serde_json::from_value::<Playlist>(pl_val.clone())
+                                && pl.id != 0
+                                && !pl.title.is_empty()
+                                && seen.insert(pl.id)
+                            {
+                                playlists.push(pl);
+                                if playlists.len() >= cap {
+                                    return Ok(playlists);
+                                }
+                            }
+                        }
+                    }
+                    next_ep = val
+                        .get("next_href")
+                        .and_then(|v| v.as_str())
+                        .filter(|s| !s.is_empty() && s.starts_with("https://api-v2.soundcloud.com/"))
+                        .map(str::to_owned);
                 }
-                if let Some(pl_val) = entry.get("playlist")
-                    && let Ok(pl) = serde_json::from_value::<Playlist>(pl_val.clone())
-                    && pl.id != 0
-                    && !pl.title.is_empty()
-                {
-                    playlists.push(pl);
+                Err(err) => {
+                    lib_err = Some(err);
+                    break;
                 }
             }
+        }
+
+        // 2. Merge `/me/playlists` as fallback/supplement (some accounts miss owned playlists in `/me/library/all`).
+        let mut own_err: Option<anyhow::Error> = None;
+        let mut next_own = Some("/me/playlists?limit=100&linked_partitioning=1".to_string());
+        for _ in 0..5 {
+            let Some(ep) = next_own.take() else { break };
+            match self.get_api_value(&ep).await {
+                Ok(val) => {
+                    let coll = val
+                        .get("collection")
+                        .and_then(|c| c.as_array())
+                        .or_else(|| val.as_array());
+                    if let Some(items) = coll {
+                        for pl_val in items {
+                            if is_ad_or_promoted(pl_val) {
+                                continue;
+                            }
+                            if let Ok(pl) = serde_json::from_value::<Playlist>(pl_val.clone())
+                                && pl.id != 0
+                                && !pl.title.is_empty()
+                                && seen.insert(pl.id)
+                            {
+                                playlists.push(pl);
+                                if playlists.len() >= cap {
+                                    return Ok(playlists);
+                                }
+                            }
+                        }
+                    }
+                    next_own = val
+                        .get("next_href")
+                        .and_then(|v| v.as_str())
+                        .filter(|s| !s.is_empty() && s.starts_with("https://api-v2.soundcloud.com/"))
+                        .map(str::to_owned);
+                }
+                Err(err) => {
+                    own_err = Some(err);
+                    break;
+                }
+            }
+        }
+
+        if playlists.is_empty()
+            && let Some(err) = lib_err.or(own_err)
+        {
+            return Err(err);
         }
         Ok(playlists)
     }
@@ -485,6 +555,22 @@ impl SoundCloudApi {
             .filter(|item| !is_ad_or_promoted(item))
             .filter_map(|item| serde_json::from_value::<Track>(item.clone()).ok())
             .filter(|track| track.id != 0 && !track.title.is_empty())
+            .collect())
+    }
+
+    pub async fn search_playlists(&self, query: &str, limit: usize) -> Result<Vec<Playlist>> {
+        let encoded: String = form_urlencoded::byte_serialize(query.trim().as_bytes()).collect();
+        let value = self
+            .get_public_api_value(&format!("/search/playlists?q={encoded}&limit={limit}"))
+            .await?;
+        Ok(value
+            .get("collection")
+            .and_then(|v| v.as_array())
+            .into_iter()
+            .flatten()
+            .filter(|item| !is_ad_or_promoted(item))
+            .filter_map(|item| serde_json::from_value::<Playlist>(item.clone()).ok())
+            .filter(|pl| pl.id != 0 && !pl.title.is_empty())
             .collect())
     }
 

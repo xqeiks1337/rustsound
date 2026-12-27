@@ -239,6 +239,56 @@ pub fn split_artist_title(label: &str) -> (String, String) {
     (String::new(), label.trim().to_string())
 }
 
+/// Parses a plain-text track list pasted from VK Music / notes / messengers (`Artist - Title`,
+/// optionally numbered like `1. Artist — Title` or bulleted with `• `), up to 1000 entries.
+pub fn parse_plain_track_list(raw: &str) -> Vec<ImportedTrackStub> {
+    let mut out = Vec::new();
+    for line in raw.lines() {
+        let mut s = line.trim();
+        if s.is_empty() || s.starts_with('#') {
+            continue;
+        }
+        // Strip leading bullets or numbering ("1. ", "12) ", "• ", "- ").
+        if let Some(rest) = s
+            .strip_prefix("• ")
+            .or_else(|| s.strip_prefix("· "))
+            .or_else(|| s.strip_prefix("- "))
+        {
+            s = rest.trim();
+        } else {
+            let digits_end = s.bytes().take_while(|b| b.is_ascii_digit()).count();
+            if digits_end > 0
+                && let Some(after_num) = s[digits_end..]
+                    .strip_prefix(". ")
+                    .or_else(|| s[digits_end..].strip_prefix(") "))
+                    .or_else(|| s[digits_end..].strip_prefix(" - "))
+            {
+                s = after_num.trim();
+            }
+        }
+        if s.is_empty() {
+            continue;
+        }
+        let (artist, title) = if let Some((a, t)) = s.split_once('\t') {
+            (a.trim().to_string(), t.trim().to_string())
+        } else {
+            split_artist_title(s)
+        };
+        if !title.is_empty() {
+            out.push(ImportedTrackStub {
+                artist,
+                title,
+                duration_secs: None,
+                url: None,
+            });
+        }
+        if out.len() >= 1000 {
+            break;
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -270,6 +320,20 @@ mod tests {
             },
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn parses_plain_text_track_lists() {
+        let raw = "1. HOME - Resonance\n• M83 — Midnight City\nSaluki\tОгней\n# comment\n2) Just A Title\n";
+        let stubs = parse_plain_track_list(raw);
+        assert_eq!(stubs.len(), 4);
+        assert_eq!(stubs[0].artist, "HOME");
+        assert_eq!(stubs[0].title, "Resonance");
+        assert_eq!(stubs[1].artist, "M83");
+        assert_eq!(stubs[1].title, "Midnight City");
+        assert_eq!(stubs[2].artist, "Saluki");
+        assert_eq!(stubs[2].title, "Огней");
+        assert_eq!(stubs[3].title, "Just A Title");
     }
 
     #[test]

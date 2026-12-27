@@ -1232,13 +1232,17 @@ impl NetClient {
         Arc::new_cyclic(|weak| {
             #[cfg(not(windows))]
             let _ = &weak;
-            Self {
+            let strategies = StrategyCache::default();
+        if let Some(ref profile) = config.network_profile_key {
+            strategies.set_network_profile(profile.clone());
+        }
+        Self {
             config: RwLock::new(config),
             tls: TlsConnector::from(tls_config.clone()),
             tls_h1: TlsConnector::from(tls_config_h1.clone()),
             doh: DohResolver::new(tls_config_h1.clone()),
             cf_pool: CloudFrontEdgePool::new(tls_config_h1.clone()),
-            strategies: StrategyCache::default(),
+            strategies,
             strategy_in_flight: Mutex::new(HashMap::new()),
             strategy_delay_scale: Mutex::new(HashMap::new()),
             ws_health: RwLock::new(HashMap::new()),
@@ -1311,6 +1315,11 @@ impl NetClient {
             Ordering::Relaxed,
         );
         *self.telemetry.active_strategy.write() = new_cfg.desync.title().to_string();
+        if let Some(ref profile) = new_cfg.network_profile_key {
+            self.strategies.set_network_profile(profile.clone());
+        } else {
+            self.strategies.set_network_profile("default");
+        }
         *self.config.write() = new_cfg;
         self.doh.clear_cache();
         self.cf_pool.clear();
@@ -3478,8 +3487,32 @@ impl NetClient {
         port: u16,
     ) -> Result<PooledSender> {
         if scheme == "https" {
-            let tls_stream = self.connect_and_tls(host, port).await?;
-            Self::handshake_tls_sender(tls_stream).await
+            let prefer_h1 = self.config.read().prefer_http1_fallback;
+            match self.connect_and_tls(host, port).await {
+                Ok(tls_stream) => match Self::handshake_tls_sender(tls_stream).await {
+                    Ok(sender) => Ok(sender),
+                    Err(h2_err) if prefer_h1 => {
+                        tracing::debug!(
+                            "HTTP/2 handshake failed for {host}:{port} ({h2_err:#}); falling back to HTTP/1.1"
+                        );
+                        self.open_http1_only_connection(scheme, host, port)
+                            .await
+                            .map(PooledSender::Http1)
+                            .map_err(|_| h2_err)
+                    }
+                    Err(err) => Err(err),
+                },
+                Err(tls_err) if prefer_h1 => {
+                    tracing::debug!(
+                        "ALPN TLS failed for {host}:{port} ({tls_err:#}); falling back to HTTP/1.1"
+                    );
+                    self.open_http1_only_connection(scheme, host, port)
+                        .await
+                        .map(PooledSender::Http1)
+                        .map_err(|_| tls_err)
+                }
+                Err(err) => Err(err),
+            }
         } else {
             let tcp = self.connect_transport_tcp(host, port).await?;
             let (sender, conn) = http1::handshake(TokioIo::new(tcp)).await?;

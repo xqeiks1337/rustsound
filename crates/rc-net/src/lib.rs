@@ -7,9 +7,13 @@ pub mod http;
 pub mod proxy_tunnel;
 pub mod selftest;
 pub mod strategy;
+pub mod zapret_helper;
 
 pub use bridge::{LocalBridgeHandle, start_local_bridge};
-pub use config::{DesyncStrategy, NetConfig, NetMode, NetTelemetry, NetTelemetrySnapshot};
+pub use config::{
+    DesyncStrategy, NetConfig, NetMode, NetTelemetry, NetTelemetrySnapshot, Zapret2HelperConfig,
+    Zapret2Preset,
+};
 pub use http::{
     DEFAULT_USER_AGENT, HttpResponse, NetClient, TransportStream, classify_network_error,
     validate_api_relay_url, validate_doh_url, validate_proxy_url,

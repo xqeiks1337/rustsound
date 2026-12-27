@@ -570,7 +570,7 @@ impl AudioEngine {
                         storage.set_json("playback_session_v1", &session)
                     }
                     PlaybackWrite::Play(track, listened_ms, started_at) => {
-                        storage.record_play_at(&track, listened_ms, started_at)
+                        storage.upsert_play_at(&track, listened_ms, started_at)
                     }
                     PlaybackWrite::Flush(done) => {
                         let _ = done.send(());
@@ -1253,6 +1253,19 @@ impl AudioEngine {
                     m.tracked_track = Some((tr.clone(), started_at));
                 }
                 m.tracked_listened_ms += rendered_ms;
+                // Periodically checkpoint active listening progress (~every 30s) via upsert
+                // so a sudden exit/crash never loses the track from Year in Review.
+                let cur_ms = m.tracked_listened_ms as u64;
+                if cur_ms >= 30_000
+                    && (cur_ms / 30_000) > ((m.tracked_listened_ms - rendered_ms).max(0.0) as u64 / 30_000)
+                    && let Some((ref t_track, t_started)) = m.tracked_track
+                {
+                    let _ = self.storage_writes.send(PlaybackWrite::Play(
+                        t_track.clone(),
+                        cur_ms,
+                        t_started,
+                    ));
+                }
                 if !m.tracked_recorded && m.tracked_listened_ms >= 30_000.0 {
                     m.tracked_recorded = true;
                     if let Some(ref lb_tok) = m.listenbrainz_token {

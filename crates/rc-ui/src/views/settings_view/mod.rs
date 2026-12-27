@@ -2748,9 +2748,21 @@ pub fn render_settings_view(
                 settings_section(card_bg, card_stroke, rounding)
                     .show(ui, |ui| {
                         ui.set_min_width(ui.available_width());
-                        ui.label(txt_semi(loc("Import music", "Импорт музыки"), 15.0, text_primary));
-                        ui.add_space(8.0);
-                        ui.label(txt_reg("Spotify · Яндекс Музыка · VK · Deezer · YouTube Music", 11.5, text_secondary));
+                        let import_hdr = ui.label(txt_semi(loc("Import music", "Импорт музыки"), 15.0, text_primary));
+                        if std::mem::take(&mut hub.import_focus_requested) {
+                            import_hdr.scroll_to_me(Some(egui::Align::TOP));
+                        }
+                        ui.add_space(6.0);
+                        ui.label(txt_reg("Spotify · Яндекс Музыка · VK Музыка · Deezer · YouTube Music", 11.5, text_secondary));
+                        ui.add_space(4.0);
+                        ui.label(txt_reg(
+                            loc(
+                                "VK Music: 1) Share → copy link to a public playlist. 2) If VK hides tracks behind login/JS, paste «Artist - Title» lines below or export CSV/M3U.",
+                                "Как перенести из VK Музыки: 1) «Поделиться» → скопируй ссылку на публичный плейлист. 2) Если плейлист закрыт или не грузится без входа, вставь список «Исполнитель - Трек» ниже или загрузи CSV/M3U.",
+                            ),
+                            11.5,
+                            text_secondary,
+                        ));
                         ui.add_space(8.0);
                         let ready = !hub.import_running && hub.import_review.is_none();
                         ui.label(txt_med(loc("Public link", "Публичная ссылка"), 12.0, text_primary));
@@ -2772,6 +2784,49 @@ pub fn render_settings_view(
                             .min_size(Vec2::new(162.0, 32.0));
                         if (ui.add_enabled(ready && valid, button).clicked() || submit) && ready && valid {
                             hub.start_external_playlist_import();
+                        }
+                        ui.add_space(8.0);
+                        ui.separator();
+                        ui.label(txt_med(
+                            loc("Paste track list (text)", "Вставить списком (текст)"),
+                            12.0,
+                            text_primary,
+                        ));
+                        let text_resp = ui.add_enabled(
+                            ready,
+                            TextEdit::multiline(&mut hub.import_text_list)
+                                .font(font_regular(12.5))
+                                .desired_rows(4)
+                                .desired_width(ui.available_width())
+                                .hint_text(loc(
+                                    "Artist - Track\nOne song per line (up to 1000)",
+                                    "Исполнитель - Трек\nПо одной песне на строку (до 1000)",
+                                )),
+                        );
+                        if text_resp.changed() {
+                            hub.import_error = None;
+                        }
+                        let text_valid = !hub.import_text_list.trim().is_empty();
+                        ui.add_space(5.0);
+                        if ui
+                            .add_enabled(
+                                ready && text_valid,
+                                egui::Button::new(txt_semi(
+                                    loc("Match text list", "Найти список в SoundCloud"),
+                                    12.5,
+                                    if ready && text_valid {
+                                        contrast_fg(accent)
+                                    } else {
+                                        text_secondary
+                                    },
+                                ))
+                                .fill(if ready && text_valid { accent } else { seg_bg })
+                                .corner_radius(CornerRadius::same(8))
+                                .min_size(Vec2::new(186.0, 32.0)),
+                            )
+                            .clicked()
+                        {
+                            hub.start_plain_text_import();
                         }
                         if hub.import_running {
                             ui.horizontal(|ui| {

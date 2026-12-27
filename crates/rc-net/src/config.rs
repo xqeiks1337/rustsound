@@ -36,6 +36,8 @@ pub enum DesyncStrategy {
     TlsSni1ByteRecord,
     /// Hybrid split: TLS header `0x16` + SNI boundaries + TLS 1.3 `key_share` (`0x0033`) extension split.
     TlsKeyShareSplit,
+    /// zapret2-inspired `midsld` multi-split: cuts TLS header `0x16`, SNI start, mid-SLD, SNI end, and `key_share`.
+    TlsMultiSplitSld,
     /// Single TLS record split across TCP segments at (2, sni_mid) with 20ms flush gap.
     SplitSni,
     /// Classic 1-byte TCP split + SNI split with 25ms flush gap.
@@ -56,6 +58,7 @@ impl DesyncStrategy {
             Self::TlsHeaderSplitSni => "TLS Header+SNI Hybrid Split",
             Self::TlsSni1ByteRecord => "TLS SNI 1-Byte Records",
             Self::TlsKeyShareSplit => "TLS KeyShare+SNI Hybrid Split",
+            Self::TlsMultiSplitSld => "TLS Multi-Split (midsld + KeyShare)",
             Self::SplitSni => "TCP Split SNI + Delay",
             Self::Split1Byte => "TCP 1-Byte Split + Delay",
             Self::MicroChunks(_) => "SNI Micro-Chunks",
@@ -66,6 +69,7 @@ impl DesyncStrategy {
     /// Concrete strategies tested in order/parallel during Auto-Probe.
     pub fn all_probe_candidates() -> &'static [DesyncStrategy] {
         &[
+            DesyncStrategy::TlsMultiSplitSld,
             DesyncStrategy::TlsKeyShareSplit,
             DesyncStrategy::TlsSni1ByteRecord,
             DesyncStrategy::TlsHeaderSplitSni,
@@ -78,6 +82,65 @@ impl DesyncStrategy {
             DesyncStrategy::Disabled,
         ]
     }
+}
+
+/// Curated `--lua-desync` presets for the optional elevated `zapret2` (`winws2` / `nfqws2`) helper.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum Zapret2Preset {
+    #[default]
+    MultiSplit,
+    MultiDisorder,
+    FakeBadSeq,
+    FakeLowTtl,
+    WsSize,
+}
+
+impl Zapret2Preset {
+    pub fn title(self) -> &'static str {
+        match self {
+            Self::MultiSplit => "multisplit (midsld)",
+            Self::MultiDisorder => "multidisorder (midsld)",
+            Self::FakeBadSeq => "fake + badseq",
+            Self::FakeLowTtl => "fake + low TTL",
+            Self::WsSize => "wssize + multisplit",
+        }
+    }
+
+    pub fn lua_desync_arg(self) -> &'static str {
+        match self {
+            Self::MultiSplit => "multisplit:pos=1,midsld",
+            Self::MultiDisorder => "multidisorder:pos=1,midsld",
+            Self::FakeBadSeq => "fake:blob=fake_default_tls:tcp_seq=-10000:repeats=2",
+            Self::FakeLowTtl => "fake:blob=fake_default_tls:ip_ttl=4:repeats=2",
+            Self::WsSize => "wssize:wsize=1:scale=6",
+        }
+    }
+
+    pub const ALL: &'static [Zapret2Preset] = &[
+        Self::MultiSplit,
+        Self::MultiDisorder,
+        Self::FakeBadSeq,
+        Self::FakeLowTtl,
+        Self::WsSize,
+    ];
+}
+
+/// Optional elevated packet-level `zapret2` helper settings (main `rustsound.exe` stays non-elevated).
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct Zapret2HelperConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    /// User-supplied path to `winws2.exe` (Windows) or `nfqws2` (Linux).
+    #[serde(default)]
+    pub binary_path: Option<String>,
+    #[serde(default)]
+    pub preset: Zapret2Preset,
+    /// Optional Windows Task Scheduler logon task (`HIGHEST`) so no repeated UAC prompts appear.
+    #[serde(default)]
+    pub autostart_task: bool,
+    /// Optional expected SHA-256 hex digest verified before spawning the helper.
+    #[serde(default)]
+    pub pinned_sha256: Option<String>,
 }
 
 fn default_true() -> bool {
@@ -130,6 +193,18 @@ pub struct NetConfig {
     /// Optional user-provided custom HTTPS DoH endpoint URL (JSON `dns-json` format).
     #[serde(default)]
     pub custom_doh_url: Option<String>,
+    /// Optional network profile key (isolates cached winning routes between Wi-Fi / hotspot / ISP).
+    #[serde(default)]
+    pub network_profile_key: Option<String>,
+    /// Fall back from HTTP/2 (ALPN h2) to HTTP/1.1 when a stream stalls under DPI.
+    #[serde(default = "default_true")]
+    pub prefer_http1_fallback: bool,
+    /// Optionally route Google/Apple OAuth login hosts through the local PAC bridge (off by default to protect 2FA/CAPTCHA).
+    #[serde(default)]
+    pub auth_proxy_oauth_providers: bool,
+    /// Optional elevated `zapret2` (`winws2`/`nfqws2`) helper configuration.
+    #[serde(default)]
+    pub zapret2_helper: Zapret2HelperConfig,
 }
 
 fn default_bridge_port() -> u16 {
@@ -159,6 +234,10 @@ impl Default for NetConfig {
             ws_fallback_direct: false,
             pinned_ips: std::collections::BTreeMap::new(),
             custom_doh_url: None,
+            network_profile_key: None,
+            prefer_http1_fallback: true,
+            auth_proxy_oauth_providers: false,
+            zapret2_helper: Zapret2HelperConfig::default(),
         }
     }
 }

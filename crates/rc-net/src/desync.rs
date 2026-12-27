@@ -114,6 +114,30 @@ pub fn find_key_share_range(buf: &[u8]) -> Option<(usize, usize)> {
     None
 }
 
+/// Locates the midpoint of the second-level domain (SLD) inside `(host_start, host_end)`,
+/// matching `zapret2`'s `midsld` split semantics (e.g. inside `soundcloud` in `api-v2.soundcloud.com`).
+pub fn find_midsld_offset(buf: &[u8], host_start: usize, host_end: usize) -> usize {
+    let fallback = host_start + (host_end.saturating_sub(host_start)) / 2;
+    if host_end <= host_start || host_end > buf.len() {
+        return fallback;
+    }
+    let host = &buf[host_start..host_end];
+    let dots: Vec<usize> = host
+        .iter()
+        .enumerate()
+        .filter_map(|(i, &b)| (b == b'.').then_some(i))
+        .collect();
+    let (sld_start, sld_end) = match dots.as_slice() {
+        [] => (0, host.len()),
+        [d] => (0, *d),
+        [.., prev, last] => (*prev + 1, *last),
+    };
+    if sld_end <= sld_start + 1 {
+        return fallback;
+    }
+    host_start + sld_start + (sld_end - sld_start) / 2
+}
+
 /// Locates exact byte offsets inside a TLS `ClientHello` record:
 /// returns `Some((record_split, sni_mid_split))` where `sni_mid_split` lies right inside
 /// the SNI hostname (`0x0000` extension) so DPI cannot read the full domain from a single segment.
@@ -324,6 +348,41 @@ pub(crate) fn build_desync_chunks(
                 }
             }
             Some((chunks, Duration::from_millis(4), true))
+        }
+        DesyncStrategy::TlsMultiSplitSld => {
+            // zapret2-inspired `1,midsld` + SNI boundaries + TLS 1.3 `key_share` hybrid split.
+            let mut cuts = vec![1usize];
+            if let Some((host_start, host_end)) = sni_range {
+                let rel_start = host_start.saturating_sub(5).max(2);
+                let rel_end = host_end.saturating_sub(5).max(rel_start + 1);
+                let mid_sld = find_midsld_offset(buf, host_start, host_end)
+                    .saturating_sub(5)
+                    .clamp(rel_start + 1, rel_end.saturating_sub(1).max(rel_start + 1));
+                cuts.push(rel_start);
+                cuts.push(mid_sld);
+                cuts.push(rel_end);
+            } else {
+                cuts.push(6);
+                cuts.push(sni_rel);
+            }
+            if let Some((ks_start, ks_end)) = find_key_share_range(buf) {
+                let rel_ks = ks_start.saturating_sub(5).max(2);
+                let rel_ks_mid = rel_ks + ks_end.saturating_sub(ks_start) / 2;
+                cuts.push(rel_ks);
+                cuts.push(rel_ks_mid);
+            }
+            let recs = split_tls_client_hello_records(buf, &cuts)?;
+            let mut chunks = Vec::with_capacity(recs.len() + 2);
+            for (idx, rec) in recs.into_iter().enumerate() {
+                if idx == 0 && rec.len() > 5 {
+                    chunks.push(rec[..1].to_vec());
+                    chunks.push(rec[1..5].to_vec());
+                    chunks.push(rec[5..].to_vec());
+                } else {
+                    chunks.push(rec);
+                }
+            }
+            Some((chunks, Duration::from_millis(3), true))
         }
         DesyncStrategy::SplitSni => {
             let c1 = 2usize.min(buf.len() - 1);
@@ -1017,5 +1076,25 @@ mod tests {
         desync.flush().await.unwrap();
         desync.shutdown().await.unwrap();
         server.await.unwrap();
+    }
+
+    #[test]
+    fn finds_midsld_and_builds_multi_split_sld_chunks() {
+        let hello = build_fake_client_hello("api-v2.soundcloud.com");
+        let (hs, he) = find_sni_range(&hello).expect("sni range");
+        let mid = find_midsld_offset(&hello, hs, he);
+        let host = std::str::from_utf8(&hello[hs..he]).unwrap();
+        let rel = mid - hs;
+        assert_eq!(host, "api-v2.soundcloud.com");
+        assert!(
+            rel > 7 && rel < 17,
+            "expected midsld inside 'soundcloud', got byte {rel} of {host}"
+        );
+        let (chunks, delay, jitter) =
+            build_desync_chunks(&hello, DesyncStrategy::TlsMultiSplitSld).expect("chunks");
+        assert!(chunks.len() >= 4);
+        assert!(jitter);
+        assert!(delay <= Duration::from_millis(10));
+        assert_eq!(chunks[0], &[0x16]);
     }
 }

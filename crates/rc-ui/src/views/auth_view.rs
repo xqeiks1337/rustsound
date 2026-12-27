@@ -339,7 +339,16 @@ pub fn render_mandatory_auth_screen(ui: &mut Ui, hub: &mut DataHub) {
                                 if rc_core::sc_auth::has_supported_login_browser() {
                                     hub.start_browser_auto_login(None);
                                 } else {
-                                    hub.open_signin_page();
+                                    hub.show_cookie_input = true;
+                                    hub.auth = AuthPhase::Required {
+                                        error: Some(
+                                            loc(
+                                                "Automatic capture requires Chrome, Edge, Brave, Yandex, Firefox, or Zen. Install one of them or paste your oauth_token below.",
+                                                "Для автоматического подхвата входа нужен Chrome, Edge, Brave, Яндекс Браузер, Firefox или Zen. Установи любой из них или вставь oauth_token ниже.",
+                                            )
+                                            .to_string(),
+                                        ),
+                                    };
                                 }
                             };
 
@@ -487,14 +496,67 @@ pub fn render_mandatory_auth_screen(ui: &mut Ui, hub: &mut DataHub) {
                             ui.add_space(14.0);
 
                             let help_r = ui.add(
-                                egui::Label::new(txt_bold("Need help?", 13.5, link_blue))
-                                    .sense(Sense::click()),
+                                egui::Label::new(txt_bold(
+                                    loc("No VPN / site blocked? Need help?", "Без VPN не грузит? Как войти и зарегаться?"),
+                                    13.0,
+                                    link_blue,
+                                ))
+                                .sense(Sense::click()),
                             );
                             if help_r.hovered() {
                                 ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
                             }
                             if help_r.clicked() {
                                 hub.show_auth_diagnostics = !hub.show_auth_diagnostics;
+                            }
+                            if hub.show_auth_diagnostics {
+                                ui.add_space(10.0);
+                                Frame::new()
+                                    .fill(Color32::from_rgb(24, 24, 28))
+                                    .stroke(Stroke::new(1.0, Color32::from_rgb(48, 48, 54)))
+                                    .corner_radius(CornerRadius::same(10))
+                                    .inner_margin(Margin::same(12))
+                                    .show(ui, |ui| {
+                                        ui.set_width(card_inner_w - 24.0);
+                                        ui.spacing_mut().item_spacing.y = 6.0;
+                                        ui.label(txt_reg(
+                                            loc(
+                                                "1) Click «Fix connection» to auto-probe DoH + CloudFront + TLS desync.\n2) Click «Create account (via bypass)» to register inside the proxied browser window.\n3) If Google sign-in gets stuck after redirecting, paste oauth_token via «Sign in with cookie» or toggle Google/Apple routing in Bypass / Proxy.",
+                                                "1) Нажми «Починить соединение» — подберём рабочий DoH + CloudFront + TLS-обход.\n2) Нажми «Создать аккаунт (через обход)» — регистрация откроется в браузере через встроенный мост.\n3) Если вход через Google завис после редиректа, вставь oauth_token по кнопке «Войти по куки» либо включи маршрутизацию Google/Apple в «Настройка обхода».",
+                                            ),
+                                            11.5,
+                                            muted,
+                                        ));
+                                        ui.horizontal_wrapped(|ui| {
+                                            if subtle_action_pill(
+                                                ui,
+                                                loc("Fix connection", "Починить соединение"),
+                                                Vec2::new(160.0, 30.0),
+                                                Color32::from_rgb(44, 44, 52),
+                                                Color32::from_rgb(58, 58, 68),
+                                                Color32::WHITE,
+                                                Color32::from_rgb(72, 72, 82),
+                                            )
+                                            .clicked()
+                                            {
+                                                hub.refresh_routes_bg();
+                                                hub.run_diagnostics();
+                                            }
+                                            if subtle_action_pill(
+                                                ui,
+                                                loc("Create account (bypass)", "Создать аккаунт (обход)"),
+                                                Vec2::new(172.0, 30.0),
+                                                Color32::from_rgb(218, 232, 255),
+                                                Color32::WHITE,
+                                                Color32::from_rgb(16, 20, 30),
+                                                Color32::TRANSPARENT,
+                                            )
+                                            .clicked()
+                                            {
+                                                launch_browser_flow(hub);
+                                            }
+                                        });
+                                    });
                             }
 
                             // Inline error banner if last login/pickup failed
@@ -688,7 +750,21 @@ pub fn render_mandatory_auth_screen(ui: &mut Ui, hub: &mut DataHub) {
                                 render_compact_net_drawer(ui, hub);
                             }
 
-                            if hub.api.has_token() {
+                            if subtle_action_pill(
+            ui,
+            loc("Paste cookie", "Войти по куки"),
+            Vec2::new(112.0, 34.0),
+            Color32::from_rgb(24, 24, 28),
+            Color32::from_rgb(38, 38, 44),
+            muted,
+            Color32::from_rgb(56, 56, 62),
+        )
+        .clicked()
+        {
+            hub.cancel_signin();
+            hub.show_cookie_input = true;
+        }
+        if hub.api.has_token() {
                                 ui.add_space(8.0);
                                 if subtle_action_pill(
                                     ui,
@@ -869,6 +945,20 @@ fn render_waiting_body(ui: &mut Ui, hub: &mut DataHub, card_inner_w: f32, muted:
         {
             hub.show_login_net_panel = !hub.show_login_net_panel;
         }
+        if subtle_action_pill(
+            ui,
+            loc("Paste cookie", "Войти по куки"),
+            Vec2::new(112.0, 34.0),
+            Color32::from_rgb(24, 24, 28),
+            Color32::from_rgb(38, 38, 44),
+            muted,
+            Color32::from_rgb(56, 56, 62),
+        )
+        .clicked()
+        {
+            hub.cancel_signin();
+            hub.show_cookie_input = true;
+        }
         if hub.api.has_token()
             && subtle_action_pill(
                 ui,
@@ -955,6 +1045,20 @@ fn render_compact_net_drawer(ui: &mut Ui, hub: &mut DataHub) {
                     } else {
                         DesyncStrategy::Disabled
                     };
+                    hub.net_draft.mark_dirty();
+                    should_apply = true;
+                }
+                if toggle_row(
+                    ui,
+                    "auth_oauth_pac",
+                    loc(
+                        "Route Google / Apple login pages via PAC",
+                        "Проксировать страницы входа Google / Apple",
+                    ),
+                    &mut hub.net_draft.auth_proxy_oauth_providers,
+                    Color32::WHITE,
+                    Color32::WHITE,
+                ) {
                     hub.net_draft.mark_dirty();
                     should_apply = true;
                 }

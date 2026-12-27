@@ -753,12 +753,37 @@ pub(super) fn render_playlist_hero_page(
                 .current_profile()
                 .is_some_and(|me| me.id != 0 && me.id == pl.user.id);
 
+            let missing_offline = hub.count_missing_offline(&pl.tracks);
             ui.horizontal_wrapped(|ui| {
                 ui.add(
                     egui::TextEdit::singleline(&mut hub.playlist_filter_query)
                         .desired_width(240.0)
                         .hint_text(loc("Filter tracks in playlist...", "Поиск в плейлисте...")),
                 );
+                if !pl.tracks.is_empty()
+                    && pill_btn(
+                        ui,
+                        ("pl_dl_btn", pl.id),
+                        &if missing_offline == 0 {
+                            loc("All saved offline ✓", "Всё скачано ✓").to_string()
+                        } else {
+                            format!(
+                                "{} ({missing_offline})",
+                                loc("Download playlist", "Скачать плейлист")
+                            )
+                        },
+                        Some(Icon::Download),
+                        Vec2::new(196.0, 30.0),
+                        Color32::WHITE,
+                        Color32::from_rgb(232, 232, 238),
+                        contrast_fg(Color32::WHITE),
+                        None,
+                        15.0,
+                    )
+                    .clicked()
+                {
+                    hub.download_playlist_offline(audio, pl.tracks.clone(), &pl.title);
+                }
                 if is_my_playlist
                     && pill_btn(
                         ui,
@@ -777,6 +802,13 @@ pub(super) fn render_playlist_hero_page(
                     hub.delete_playlist_by_id(pl.id);
                 }
             });
+            crate::views::queue_modals::render_download_status(
+                ui,
+                hub,
+                audio,
+                snap,
+                vis.text_secondary,
+            );
 
             ui.add_space(12.0);
             let filtered_tracks = hub.filtered_playlist_arc();

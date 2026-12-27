@@ -354,6 +354,10 @@ pub struct DataHub {
     pub likes_filter_query: String,
     pub likes_sort: TrackSortMode,
     pub playlist_filter_query: String,
+    pub playlists_filter_query: String,
+    pub playlists_mine_only: bool,
+    pub playlists_sort_mode: u8,
+    pub playlists_error: Option<String>,
 
     // Playlist CRUD modal & timed comments draft
     pub add_to_playlist_track: Option<Track>,
@@ -405,6 +409,8 @@ pub struct DataHub {
     pub bridge_handle: Option<LocalBridgeHandle>,
     pub toasts: Vec<ToastItem>,
     pub import_playlist_url: String,
+    pub import_text_list: String,
+    pub import_focus_requested: bool,
     pub import_running: bool,
     pub import_error: Option<String>,
     pub import_review: Option<rc_core::PlaylistImportReport>,
@@ -604,6 +610,10 @@ impl DataHub {
             likes_filter_query: String::new(),
             likes_sort: TrackSortMode::Newest,
             playlist_filter_query: String::new(),
+            playlists_filter_query: String::new(),
+            playlists_mine_only: false,
+            playlists_sort_mode: 0,
+            playlists_error: None,
             add_to_playlist_track: None,
             new_playlist_title: String::new(),
             new_playlist_public: false,
@@ -644,6 +654,8 @@ impl DataHub {
             bridge_handle: None,
             toasts: Vec::new(),
             import_playlist_url: String::new(),
+            import_text_list: String::new(),
+            import_focus_requested: false,
             import_running: false,
             import_error: None,
             import_review: None,
@@ -1265,8 +1277,12 @@ impl DataHub {
                 }
                 self.loading_playlists = false;
                 match res {
-                    Ok(pls) => self.playlists = pls,
+                    Ok(pls) => {
+                        self.playlists = pls;
+                        self.playlists_error = None;
+                    }
                     Err(err) => {
+                        self.playlists_error = Some(err.clone());
                         self.push_toast(format!("Не удалось загрузить плейлисты: {err}"));
                     }
                 }
@@ -1878,6 +1894,36 @@ impl DataHub {
                 .map_err(|e| format!("{e:#}"));
             inbox.send(AsyncMessage::PlaylistImported(res));
         });
+    }
+
+    pub fn start_plain_text_import(&mut self) {
+        let raw = self.import_text_list.trim().to_string();
+        if raw.is_empty() || self.import_running || self.import_review.is_some() {
+            return;
+        }
+        let stubs = rc_core::portable_lists::parse_plain_track_list(&raw);
+        if stubs.is_empty() {
+            self.import_error = Some(
+                "Не найдено строк формата «Исполнитель - Трек». Попробуй по одной песне на строку."
+                    .to_string(),
+            );
+            return;
+        }
+        self.import_error = None;
+        self.import_running = true;
+        let api = self.api.clone();
+        let inbox = self.inbox.clone();
+        self.rt.spawn(async move {
+            let report =
+                rc_core::import::match_playlist(&api, rc_core::ExternalPlatform::VkMusic, stubs, 1000)
+                    .await;
+            inbox.send(AsyncMessage::PlaylistImported(Ok(report)));
+        });
+    }
+
+    pub fn open_import_panel(&mut self) {
+        self.import_focus_requested = true;
+        self.navigate_to(NavPage::Settings);
     }
 
     pub fn verify_saved_session(&mut self) {
@@ -2863,6 +2909,43 @@ impl DataHub {
             runtime.spawn_blocking(move || {
                 inbox.send(AsyncMessage::OfflineListLoaded(storage.list_offline_tracks()));
             });
+        }
+    }
+
+    pub fn count_missing_offline(&self, tracks: &[Track]) -> usize {
+        let saved: std::collections::HashSet<u64> =
+            self.offline.iter().map(|e| e.track.id).collect();
+        let mut seen = std::collections::HashSet::new();
+        tracks
+            .iter()
+            .filter(|t| t.id != 0 && seen.insert(t.id) && !saved.contains(&t.id))
+            .count()
+    }
+
+    pub fn download_playlist_offline(
+        &mut self,
+        audio: &Arc<rc_audio::AudioEngine>,
+        tracks: Vec<Track>,
+        label: &str,
+    ) {
+        let missing = self.count_missing_offline(&tracks);
+        if missing == 0 {
+            self.push_toast(loc(
+                "All tracks in this list are already saved offline",
+                "Все треки уже скачаны для оффлайна",
+            ));
+            return;
+        }
+        if audio.download_batch_offline(tracks, self.reload_offline_on_finish()) {
+            self.push_toast(format!(
+                "{} {label} ({missing})",
+                loc("Queued offline:", "В очереди на скачивание:")
+            ));
+        } else {
+            self.push_toast(loc(
+                "Another offline download batch is already running",
+                "Уже выполняется другая пакетная загрузка",
+            ));
         }
     }
 

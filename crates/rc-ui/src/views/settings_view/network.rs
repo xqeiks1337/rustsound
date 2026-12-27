@@ -166,6 +166,7 @@ pub(super) fn render_network_card(
                     &mut hub.net_draft.desync,
                     &[
                         (DesyncStrategy::Auto, "Auto"),
+                        (DesyncStrategy::TlsMultiSplitSld, "midsld+KS"),
                         (DesyncStrategy::TlsKeyShareSplit, "KeyShare"),
                         (DesyncStrategy::TlsSni1ByteRecord, "SNI 1-Byte"),
                         (DesyncStrategy::TlsHeaderSplitSni, "Header+SNI"),
@@ -182,6 +183,35 @@ pub(super) fn render_network_card(
                     text_secondary,
                     text_primary,
                     7.0,
+                ) {
+                    hub.net_draft.mark_dirty();
+                    should_apply = true;
+                }
+                ui.add_space(6.0);
+                if toggle_row(
+                    ui,
+                    "net_h1_fallback_sw",
+                    loc(
+                        "ALPN HTTP/1.1 fallback when HTTP/2 stalls",
+                        "Авто-откат HTTP/2 → HTTP/1.1 при зависании потока",
+                    ),
+                    &mut hub.net_draft.prefer_http1_fallback,
+                    accent,
+                    text_primary,
+                ) {
+                    hub.net_draft.mark_dirty();
+                    should_apply = true;
+                }
+                if toggle_row(
+                    ui,
+                    "net_oauth_pac_sw",
+                    loc(
+                        "Also route Google / Apple login pages via local PAC bridge",
+                        "Маршрутизировать также страницы входа Google / Apple через PAC-мост",
+                    ),
+                    &mut hub.net_draft.auth_proxy_oauth_providers,
+                    accent,
+                    text_primary,
                 ) {
                     hub.net_draft.mark_dirty();
                     should_apply = true;
@@ -659,6 +689,239 @@ pub(super) fn render_network_card(
                     "Настройки прокси / релея сохранены",
                 ));
             }
+
+            // Optional elevated packet-level zapret2 helper card (main app stays non-elevated).
+            ui.add_space(12.0);
+            Frame::new()
+                .fill(Color32::from_rgba_unmultiplied(255, 255, 255, 8))
+                .stroke(Stroke::new(1.0, card_stroke))
+                .corner_radius(CornerRadius::same(10))
+                .inner_margin(Margin::same(12))
+                .show(ui, |ui| {
+                    let helper_running = ui.ctx().data(|d| {
+                        let key = egui::Id::unique("z2_helper_poll");
+                        d.get_temp::<(std::time::Instant, bool)>(key)
+                    });
+                    let is_running = match helper_running {
+                        Some((ts, val)) if ts.elapsed() < std::time::Duration::from_secs(3) => val,
+                        _ => {
+                            let val = rc_net::zapret_helper::is_helper_running();
+                            ui.ctx().data_mut(|d| {
+                                d.insert_temp(
+                                    egui::Id::unique("z2_helper_poll"),
+                                    (std::time::Instant::now(), val),
+                                );
+                            });
+                            val
+                        }
+                    };
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(txt_bold(
+                            loc(
+                                "Advanced DPI bypass (zapret 2.0 / winws2)",
+                                "Продвинутый обход (zapret 2.0 / winws2)",
+                            ),
+                            13.5,
+                            text_primary,
+                        ));
+                        let st_color = if is_running { ok_green } else { text_secondary };
+                        ui.label(txt_med(
+                            if is_running {
+                                loc("· Active", "· Запущен")
+                            } else {
+                                loc("· Off (user-space active)", "· Выключен (работает user-space)")
+                            },
+                            11.5,
+                            st_color,
+                        ));
+                    });
+                    ui.add_space(4.0);
+                    ui.label(txt_reg(
+                        loc(
+                            "Rustsound itself never runs as Administrator. This optional helper uses a user-supplied winws2.exe / nfqws2 binary (WinDivert / NFQUEUE) scoped strictly to SoundCloud domains, with UAC requested only for the helper.",
+                            "Сам Rustsound не запускается от имени администратора. Этот опциональный помощник использует твой winws2.exe / nfqws2 (WinDivert / NFQUEUE) только для доменов SoundCloud; права UAC запрашиваются только для помощника.",
+                        ),
+                        11.5,
+                        text_secondary,
+                    ));
+                    ui.add_space(8.0);
+                    ui.horizontal(|ui| {
+                        let bin_resp = ui.add(
+                            TextEdit::singleline(&mut hub.net_draft.zapret2_binary_path)
+                                .hint_text(loc(
+                                    "Path to winws2.exe / nfqws2",
+                                    "Путь к winws2.exe / nfqws2",
+                                ))
+                                .desired_width((ui.available_width() - 120.0).max(160.0)),
+                        );
+                        if bin_resp.changed() {
+                            hub.net_draft.mark_dirty();
+                        }
+                        if ui
+                            .button(loc("Browse…", "Выбрать…"))
+                            .clicked()
+                            && let Some(path) = rfd::FileDialog::new().pick_file()
+                        {
+                            hub.net_draft.zapret2_binary_path = path.to_string_lossy().to_string();
+                            hub.net_draft.mark_dirty();
+                        }
+                    });
+                    ui.add_space(6.0);
+                    let sha_resp = ui.add(
+                        TextEdit::singleline(&mut hub.net_draft.zapret2_pinned_sha256)
+                            .hint_text(loc(
+                                "Optional expected SHA-256 (64 hex chars)",
+                                "Необязательный SHA-256 для проверки файла (64 hex)",
+                            ))
+                            .desired_width(ui.available_width()),
+                    );
+                    if sha_resp.changed() {
+                        hub.net_draft.mark_dirty();
+                    }
+                    ui.add_space(6.0);
+                    ui.horizontal_wrapped(|ui| {
+                        for preset in rc_net::Zapret2Preset::ALL {
+                            let sel = hub.net_draft.zapret2_preset == *preset;
+                            if ui.selectable_label(sel, preset.title()).clicked() && !sel {
+                                hub.net_draft.zapret2_preset = *preset;
+                                hub.net_draft.mark_dirty();
+                            }
+                        }
+                    });
+                    ui.add_space(8.0);
+                    ui.horizontal_wrapped(|ui| {
+                        if pill_btn(
+                            ui,
+                            "z2_start_btn",
+                            loc("Start helper (UAC)", "Запустить (UAC)"),
+                            Some(Icon::Shield),
+                            Vec2::new(152.0, 28.0),
+                            accent,
+                            accent,
+                            contrast_fg(accent),
+                            None,
+                            7.0,
+                        )
+                        .clicked()
+                        {
+                            let helper_cfg = rc_net::Zapret2HelperConfig {
+                                enabled: true,
+                                binary_path: Some(hub.net_draft.zapret2_binary_path.trim().to_string())
+                                    .filter(|s| !s.is_empty()),
+                                preset: hub.net_draft.zapret2_preset,
+                                autostart_task: hub.net_draft.zapret2_autostart_task,
+                                pinned_sha256: Some(hub.net_draft.zapret2_pinned_sha256.trim().to_string())
+                                    .filter(|s| !s.is_empty()),
+                            };
+                            let state_dir = hub.api.storage().paths().root.clone();
+                            let include_oauth = hub.net_draft.auth_proxy_oauth_providers;
+                            hub.net_draft.zapret2_status = Some(
+                                rc_net::zapret_helper::launch_helper_elevated(
+                                    &helper_cfg,
+                                    &state_dir,
+                                    include_oauth,
+                                )
+                                .map(|()| {
+                                    loc(
+                                        "Helper launched with SoundCloud hostlist",
+                                        "Помощник запущен с hostlist только для SoundCloud",
+                                    )
+                                    .to_string()
+                                })
+                                .map_err(|e| {
+                                    format!(
+                                        "{e:#} — {}",
+                                        loc(
+                                            "continuing in user-space AutoAntiBlock",
+                                            "продолжаем в user-space AutoAntiBlock"
+                                        )
+                                    )
+                                }),
+                            );
+                            ui.ctx().data_mut(|d| {
+                                d.remove::<(std::time::Instant, bool)>(egui::Id::unique("z2_helper_poll"));
+                            });
+                            should_apply = true;
+                        }
+                        if pill_btn(
+                            ui,
+                            "z2_stop_btn",
+                            loc("Stop helper", "Остановить"),
+                            None,
+                            Vec2::new(112.0, 28.0),
+                            seg_bg,
+                            seg_act,
+                            text_primary,
+                            None,
+                            7.0,
+                        )
+                        .clicked()
+                        {
+                            hub.net_draft.zapret2_status = Some(
+                                rc_net::zapret_helper::stop_helper()
+                                    .map(|()| loc("Helper stopped", "Помощник остановлен").to_string())
+                                    .map_err(|e| format!("{e:#}")),
+                            );
+                            ui.ctx().data_mut(|d| {
+                                d.remove::<(std::time::Instant, bool)>(egui::Id::unique("z2_helper_poll"));
+                            });
+                        }
+                        if toggle_row(
+                            ui,
+                            "z2_schtask_sw",
+                            loc(
+                                "Windows Task Scheduler autostart (no repeat UAC)",
+                                "Автозапуск через Планировщик Windows (без повторных UAC)",
+                            ),
+                            &mut hub.net_draft.zapret2_autostart_task,
+                            accent,
+                            text_primary,
+                        ) {
+                            let helper_cfg = rc_net::Zapret2HelperConfig {
+                                enabled: hub.net_draft.zapret2_autostart_task,
+                                binary_path: Some(hub.net_draft.zapret2_binary_path.trim().to_string())
+                                    .filter(|s| !s.is_empty()),
+                                preset: hub.net_draft.zapret2_preset,
+                                autostart_task: hub.net_draft.zapret2_autostart_task,
+                                pinned_sha256: Some(hub.net_draft.zapret2_pinned_sha256.trim().to_string())
+                                    .filter(|s| !s.is_empty()),
+                            };
+                            let state_dir = hub.api.storage().paths().root.clone();
+                            let include_oauth = hub.net_draft.auth_proxy_oauth_providers;
+                            if let Err(err) = rc_net::zapret_helper::set_autostart_task(
+                                hub.net_draft.zapret2_autostart_task,
+                                &helper_cfg,
+                                &state_dir,
+                                include_oauth,
+                            ) {
+                                hub.net_draft.zapret2_autostart_task = false;
+                                hub.net_draft.zapret2_status = Some(Err(format!("{err:#}")));
+                            } else {
+                                hub.net_draft.zapret2_status = Some(Ok(
+                                    if hub.net_draft.zapret2_autostart_task {
+                                        loc("Scheduled task created", "Задача автозапуска создана")
+                                    } else {
+                                        loc("Scheduled task removed", "Задача автозапуска удалена")
+                                    }
+                                    .to_string(),
+                                ));
+                                hub.net_draft.mark_dirty();
+                                should_apply = true;
+                            }
+                        }
+                    });
+                    if let Some(ref z_res) = hub.net_draft.zapret2_status {
+                        ui.add_space(4.0);
+                        match z_res {
+                            Ok(m) => {
+                                ui.label(txt_reg(m, 11.5, ok_green));
+                            }
+                            Err(e) => {
+                                ui.label(txt_reg(e, 11.5, warn_amber));
+                            }
+                        }
+                    }
+                });
         });
 
     if should_test_draft {

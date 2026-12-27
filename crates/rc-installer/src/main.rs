@@ -1349,15 +1349,15 @@ impl InstallerApp {
                     ui.add_space(10.0);
                     hairline_divider(ui, CARD_W - 32.0);
                     ui.add_space(8.0);
-                    ui.label(txt_semi("Что нового в 1.3.0", 11.5, TEXT_MAIN));
+                    ui.label(txt_semi("Что нового в 1.4.0", 11.5, TEXT_MAIN));
                     ui.add_space(3.0);
                     ui.label(txt_reg(
-                        "• Новая карточка «Моя волна» с полной подстройкой под тему и обложку",
+                        "• Каскадный откат GPU, очищенные логи и обход zapret 2.0 (user-space + winws2)",
                         11.0,
                         TEXT_SEC,
                     ));
                     ui.label(txt_reg(
-                        "• Обновлённый выбор Classic / Lite / Ultra-Lite и 10 пресетов со свотчами",
+                        "• Скачивание плейлистов целиком, поиск/импорт из VK и фикс входа через Google",
                         11.0,
                         TEXT_SEC,
                     ));

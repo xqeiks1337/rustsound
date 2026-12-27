@@ -842,6 +842,53 @@ pub fn render_diagnostics_card(
             }
             if pill_btn(
                 ui,
+                "diag_copy_last_crash",
+                loc("Copy last crash", "Скопировать последний краш"),
+                Some(Icon::Copy),
+                Vec2::new(178.0, 28.0),
+                seg_bg,
+                seg_act,
+                text_primary,
+                None,
+                8.0,
+            )
+            .clicked()
+            {
+                let crash_dir = hub.api.storage().paths().root.join("crashes");
+                let latest = std::fs::read_dir(&crash_dir)
+                    .ok()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(Result::ok)
+                    .filter(|e| {
+                        e.file_name()
+                            .to_string_lossy()
+                            .starts_with("crash_")
+                    })
+                    .max_by_key(|e| e.metadata().and_then(|m| m.modified()).ok());
+                let startup_log = std::env::temp_dir().join("Rustsound-Startup.log");
+                let text = if let Some(entry) = latest {
+                    std::fs::read_to_string(entry.path()).unwrap_or_default()
+                } else if let Ok(s) = std::fs::read_to_string(&startup_log) {
+                    format!("--- Rustsound-Startup.log ---\n{s}")
+                } else {
+                    String::new()
+                };
+                if text.is_empty() {
+                    hub.push_toast(loc(
+                        "No crash logs found",
+                        "Файлы краш-логов не найдены",
+                    ));
+                } else {
+                    ui.ctx().copy_text(text);
+                    hub.push_toast(loc(
+                        "Latest sanitized crash log copied",
+                        "Последний очищенный краш-лог скопирован",
+                    ));
+                }
+            }
+            if pill_btn(
+                ui,
                 "diag_reset_peaks",
                 loc("Reset Peaks", "Сбросить пики"),
                 Some(Icon::Refresh),

@@ -249,6 +249,15 @@ pub fn render_stats_page(
                 s.total_minutes as f64 / s.total_plays as f64,
                 loc("min per play", "мин за прослушивание")
             ), 14.0, text_secondary));
+            ui.add_space(4.0);
+            ui.label(txt_reg(
+                loc(
+                    "Counts all tracks played inside Rustsound (≥ 1 sec, checkpointed every 30 sec). Web history from soundcloud.com is not imported.",
+                    "Считаются все треки, прослушанные внутри Rustsound (от 1 сек, сохранение каждые 30 сек). История с сайта soundcloud.com не подтягивается.",
+                ),
+                11.5,
+                text_secondary,
+            ));
             ui.add_space(10.0);
             // Hero Wrapped KPI Cards: строго чёрно-белая + оранжевый акцент (ни одного фиолетового/зелёного/красного!)
             let kpi_w = ((ui.available_width() - 36.0) / 4.0).clamp(160.0, 260.0);

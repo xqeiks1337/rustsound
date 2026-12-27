@@ -112,6 +112,14 @@ pub struct WhatsNewEntry {
 
 pub const WHATS_NEW_ITEMS: &[WhatsNewEntry] = &[
     WhatsNewEntry {
+        icon: Icon::Shield,
+        version_tag: Some("1.4.0"),
+        title_en: "GPU Recovery, Hybrid zapret 2.0 Bypass, Offline Playlists & VK Import",
+        title_ru: "Исправление GPU, обход zapret 2.0, скачивание плейлистов и VK",
+        desc_en: "Added sanitized crash diagnostics and a 5-stage Windows GPU recovery chain (DX12 → DX12 opaque → Vulkan → OpenGL → WARP) with auto-saved backend and --reset-graphics. Upgraded rc-net with midsld+KeyShare desync, HTTP/2 → HTTP/1.1 fallback, per-network profiles, and an optional elevated winws2/nfqws2 helper (main app stays non-elevated). Added whole-playlist offline downloads, paginated/searchable playlists with live preview, VK SSR + plain-text list import, fixed Google login encoding & cookie capture, added no-VPN registration/help on sign-in, and periodic 30s Year-in-Review checkpointing.",
+        desc_ru: "Добавлены очищенные логи падений и 5-ступенчатый откат GPU на Windows (DX12 → DX12 без прозрачности → Vulkan → OpenGL → WARP) с автосохранением рабочего бэкенда и --reset-graphics. В rc-net добавлены стратегия midsld+KeyShare, авто-откат HTTP/2 → HTTP/1.1, профили сетей и опциональный UAC-помощник winws2/nfqws2 (сам Rustsound запускается без прав админа). Добавлено скачивание плейлистов целиком в оффлайн, пагинация и поиск плейлистов (включая живое превью), импорт из VK списком текста, фикс кодировки и куки Google-входа, регистрация через обход и сохранение «Итогов года» каждые 30 сек.",
+    },
+    WhatsNewEntry {
         icon: Icon::Sparkles,
         version_tag: Some("1.3.0"),
         title_en: "My Wave Redesign, Performance Picker & Installer 1.3",

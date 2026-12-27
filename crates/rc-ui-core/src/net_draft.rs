@@ -20,6 +20,13 @@ pub struct NetConfigDraft {
     pub ws_proxy: String,
     pub api_relay_base: String,
     pub custom_doh_url: String,
+    pub prefer_http1_fallback: bool,
+    pub auth_proxy_oauth_providers: bool,
+    pub zapret2_binary_path: String,
+    pub zapret2_preset: rc_net::Zapret2Preset,
+    pub zapret2_pinned_sha256: String,
+    pub zapret2_autostart_task: bool,
+    pub zapret2_status: Option<Result<String, String>>,
     pub dirty: bool,
     pub initialized: bool,
     pub last_validation_error: Option<String>,
@@ -41,6 +48,13 @@ impl Default for NetConfigDraft {
             ws_proxy: String::new(),
             api_relay_base: String::new(),
             custom_doh_url: String::new(),
+            prefer_http1_fallback: true,
+            auth_proxy_oauth_providers: false,
+            zapret2_binary_path: String::new(),
+            zapret2_preset: rc_net::Zapret2Preset::default(),
+            zapret2_pinned_sha256: String::new(),
+            zapret2_autostart_task: false,
+            zapret2_status: None,
             dirty: false,
             initialized: false,
             last_validation_error: None,
@@ -77,6 +91,12 @@ impl NetConfigDraft {
         self.ws_proxy = cfg.ws_proxy.clone().unwrap_or_default();
         self.api_relay_base = cfg.api_relay_base.clone().unwrap_or_default();
         self.custom_doh_url = cfg.custom_doh_url.clone().unwrap_or_default();
+        self.prefer_http1_fallback = cfg.prefer_http1_fallback;
+        self.auth_proxy_oauth_providers = cfg.auth_proxy_oauth_providers;
+        self.zapret2_binary_path = cfg.zapret2_helper.binary_path.clone().unwrap_or_default();
+        self.zapret2_preset = cfg.zapret2_helper.preset;
+        self.zapret2_pinned_sha256 = cfg.zapret2_helper.pinned_sha256.clone().unwrap_or_default();
+        self.zapret2_autostart_task = cfg.zapret2_helper.autostart_task;
         self.dirty = false;
         self.initialized = true;
         self.last_validation_error = None;
@@ -157,6 +177,14 @@ impl NetConfigDraft {
             || self.api_relay_base.trim().trim_end_matches('/') != saved_relay
             || self.custom_doh_url.trim()
                 != active_saved.custom_doh_url.as_deref().unwrap_or("").trim()
+            || self.prefer_http1_fallback != active_saved.prefer_http1_fallback
+            || self.auth_proxy_oauth_providers != active_saved.auth_proxy_oauth_providers
+            || self.zapret2_binary_path.trim()
+                != active_saved.zapret2_helper.binary_path.as_deref().unwrap_or("").trim()
+            || self.zapret2_preset != active_saved.zapret2_helper.preset
+            || self.zapret2_pinned_sha256.trim()
+                != active_saved.zapret2_helper.pinned_sha256.as_deref().unwrap_or("").trim()
+            || self.zapret2_autostart_task != active_saved.zapret2_helper.autostart_task
     }
 
     /// Returns whether the Apply / Save button should be enabled right now.
@@ -177,6 +205,18 @@ impl NetConfigDraft {
         cfg.auto_refresh_routes = self.auto_refresh_routes;
         cfg.desync = self.desync;
         cfg.data_saver_mode = self.data_saver_mode;
+        cfg.prefer_http1_fallback = self.prefer_http1_fallback;
+        cfg.auth_proxy_oauth_providers = self.auth_proxy_oauth_providers;
+        cfg.zapret2_helper.binary_path = {
+            let p = self.zapret2_binary_path.trim();
+            (!p.is_empty()).then(|| p.to_string())
+        };
+        cfg.zapret2_helper.preset = self.zapret2_preset;
+        cfg.zapret2_helper.pinned_sha256 = {
+            let h = self.zapret2_pinned_sha256.trim();
+            (!h.is_empty()).then(|| h.to_ascii_lowercase())
+        };
+        cfg.zapret2_helper.autostart_task = self.zapret2_autostart_task;
 
         let proxy_trim = self.upstream_proxy.trim();
         if proxy_trim.is_empty() {
